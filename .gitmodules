@@ -1,3 +1,7 @@
 [submodule "demo/quickSafe"]
 	path = demo/quickSafe
 	url = ../quickSafe-subupstream
+
+[submodule "demo/vulnerability_demo_c"]
+	path = demo/vulnerability_demo_c
+	url = ../vulnerability_demo_c-subupstream

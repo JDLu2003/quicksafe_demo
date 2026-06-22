@@ -17,6 +17,7 @@ namespace {
 
 struct Allocation {
   void *mapping;
+  void *object_page;
   size_t mapping_size;
   size_t requested_size;
   size_t usable_size;
@@ -90,17 +91,18 @@ extern "C" void *qs_isolated_malloc(size_t size) {
     return nullptr;
   }
 
-  char *user = static_cast<char *>(mapping) + page;
-  if (mprotect(user, usable, PROT_READ | PROT_WRITE) != 0) {
-    runtime_log("alloc-fail", "mprotect-object", user, size, usable);
+  char *object_page = static_cast<char *>(mapping) + page;
+  char *user = object_page + usable - (size == 0 ? 1 : size);
+  if (mprotect(object_page, usable, PROT_READ | PROT_WRITE) != 0) {
+    runtime_log("alloc-fail", "mprotect-object", object_page, size, usable);
     munmap(mapping, mapping_size);
     return nullptr;
   }
 
   {
     std::lock_guard<std::mutex> lock(g_mu);
-    g_allocations[user] =
-        Allocation{mapping, mapping_size, size, usable, pthread_self(), false};
+    g_allocations[user] = Allocation{mapping, object_page, mapping_size, size,
+                                     usable, pthread_self(), false};
   }
 
   runtime_log("alloc", "isolated", user, size, usable);
@@ -138,7 +140,8 @@ extern "C" void qs_isolated_free(void *ptr) {
     allocation = it->second;
   }
 
-  if (mprotect(ptr, allocation.usable_size, PROT_NONE) != 0) {
+  if (mprotect(allocation.object_page, allocation.usable_size, PROT_NONE) !=
+      0) {
     runtime_log("free-error", "mprotect-freed", ptr, allocation.requested_size,
                 allocation.usable_size);
     return;
