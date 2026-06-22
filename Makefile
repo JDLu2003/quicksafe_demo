@@ -1,0 +1,35 @@
+ROOT := $(CURDIR)
+BUILD := $(ROOT)/build
+CXX := clang++
+LLVM_CONFIG := llvm-config
+DEMO_DIR := $(ROOT)/demo/quickSafe
+
+.PHONY: all pass runtime-smoke baseline verify run-all clean
+
+all: pass runtime-smoke baseline
+
+pass: $(BUILD)/QuickSafePass.so
+
+$(BUILD):
+	mkdir -p $@
+
+$(BUILD)/QuickSafePass.so: pass/QuickSafePass.cpp | $(BUILD)
+	$(CXX) -std=c++17 -fPIC -shared $< -o $@ $$($(LLVM_CONFIG) --cxxflags --ldflags --libs core passes support)
+
+runtime-smoke: $(BUILD)/runtime_smoke
+	$(BUILD)/runtime_smoke
+
+$(BUILD)/runtime_smoke: tests/runtime_smoke.cpp runtime/qs_runtime.cpp runtime/qs_runtime.h | $(BUILD)
+	$(CXX) -std=c++17 -g -O0 -pthread -I$(ROOT) tests/runtime_smoke.cpp runtime/qs_runtime.cpp -o $@
+
+baseline:
+	$(MAKE) -C $(DEMO_DIR) BUILD_DIR=$(BUILD)/quickSafe-baseline TARGET=$(BUILD)/baseline_demo
+
+verify:
+	tests/verify.sh
+
+run-all:
+	scripts/run_all.sh
+
+clean:
+	rm -rf $(BUILD) logs/*.log
