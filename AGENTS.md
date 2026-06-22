@@ -1,0 +1,79 @@
+# AGENTS.md
+
+## Project Goal
+
+This repository implements a custom demo for directed memory object isolation.
+
+The goal is to demonstrate that explicitly selected allocation sites can be routed to an isolated allocator while ordinary heap and stack objects remain on their normal paths. The demo must cover heap objects, stack objects, ordinary objects, target objects, cross-file flows, callback-style access, multiple release paths, and concurrent execution.
+
+## Current Status
+
+- `demo/quickSafe/` is a standalone demo project.
+- The demo source code and demo build system are independent from compiler pass and runtime implementation details.
+- The demo builds through its own `Makefile`.
+- The top-level build currently supports:
+  - building the LLVM pass artifact
+  - building and running the runtime smoke test
+  - building the baseline demo through the demo's own Makefile
+  - running baseline demo modes through the verification scripts
+- A transparent hardening entry point has not been implemented yet.
+- The current repository directory is not initialized as a git repository.
+
+## Important Paths
+
+- `TASKS.md`: original project task description and acceptance goals.
+- `README.md`: repository overview and current build instructions.
+- `demo/quickSafe/README.md`: standalone demo description, bug modes, and demo-local build instructions.
+- `demo/quickSafe/Makefile`: ordinary demo build system. It must stay independent from pass/runtime details.
+- `demo/quickSafe/src/`: demo source code.
+- `runtime/`: isolated allocator runtime and runtime smoke target.
+- `pass/QuickSafePass.cpp`: LLVM pass implementation.
+- `config/targets.json`: source-location target configuration for the quickSafe demo.
+- `scripts/build.sh`: top-level build script.
+- `scripts/run_all.sh`: top-level baseline run script.
+- `tests/verify.sh`: current verification entry point.
+- `docs/test-report.md`: current expected verification evidence.
+- `docs/superpowers/specs/`: design notes.
+- `docs/superpowers/plans/`: implementation notes.
+
+## Build And Verification
+
+Use:
+
+```sh
+make verify
+```
+
+or:
+
+```sh
+scripts/build.sh
+tests/verify.sh
+```
+
+Current verification builds the pass, builds and runs the runtime smoke test, builds the baseline demo through `demo/quickSafe/Makefile`, and runs baseline modes.
+
+## Git And Generated Files
+
+- Do not assume git history exists in this directory.
+- If git is needed, initialize it intentionally from the repository root.
+- Do not commit generated outputs from:
+  - `build/`
+  - `logs/`
+  - `demo/quickSafe/build/`
+- Add or maintain `.gitignore` before committing generated build artifacts.
+
+## Hard Requirements For Future Work
+
+- Do not add compiler pass flags to `demo/quickSafe/Makefile`.
+- Do not add runtime library references to `demo/quickSafe/Makefile`.
+- Do not include `runtime/qs_runtime.h` from files under `demo/quickSafe/src/`.
+- Do not call `qs_*` runtime APIs from files under `demo/quickSafe/src/`.
+- Do not add `hardened` targets to the demo-local Makefile.
+- Do not make the demo source code depend on pass-specific macros, attributes, headers, or build variables.
+- Do not implement hardening by directly enumerating `demo/quickSafe/src/*.cpp` in the top-level Makefile.
+- Do not implement hardening by adding `-fpass-plugin` directly to the demo build system.
+
+## Intended Direction For Hardening
+
+Future hardening should be introduced through a transparent compiler entry point, such as a compiler wrapper or an in-tree compiler integration. The demo project should continue to build as an ordinary project without knowing that instrumentation exists.
