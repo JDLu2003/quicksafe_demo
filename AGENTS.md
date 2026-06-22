@@ -83,3 +83,7 @@ Hardening should be introduced through the transparent compiler wrapper under `t
 在运行程序时，禁止现场编写和执行任何 shell 脚本，应当将执行命令写入到 Makefile 中，并通过 `make` 命令来执行。禁止直接在命令行中输入编译和运行命令。
 
 在 Makefile 中使用中文对命令进行说明
+
+## 中文
+
+使用中文对文档进行说明

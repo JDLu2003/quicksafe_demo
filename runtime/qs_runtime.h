@@ -7,12 +7,24 @@
 extern "C" {
 #endif
 
+/* 对象放置模式 */
+#define QS_MODE_UNDERFLOW 0
+#define QS_MODE_OVERFLOW  1
+
+/* 保留 API（向后兼容） */
 void *qs_isolated_malloc(size_t size);
 void qs_isolated_free(void *ptr);
 void qs_free(void *ptr);
 int qs_is_isolated(void *ptr);
 size_t qs_page_size(void);
 void qs_install_segv_handler(void);
+
+/* 新增 API */
+void *qs_isolated_malloc_mode(size_t size, int mode);
+void qs_set_multi_quarantine_capacity(size_t cap);
+int qs_in_guard_region(const void *ptr);
+int qs_protect_range(void *addr, size_t size);
+void *qs_isolated_global(size_t size);
 
 #ifdef __cplusplus
 }

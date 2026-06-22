@@ -4,7 +4,7 @@ CXX := clang++
 LLVM_CONFIG := llvm-config
 DEMO_DIR := $(ROOT)/demo/quickSafe
 
-.PHONY: all pass runtime-smoke baseline hardened verify run-all clean
+.PHONY: all pass runtime-smoke runtime-test baseline hardened verify run-all clean
 
 all: pass runtime-smoke baseline hardened
 
@@ -21,6 +21,13 @@ runtime-smoke: $(BUILD)/runtime_smoke
 
 $(BUILD)/runtime_smoke: tests/runtime_smoke.cpp runtime/qs_runtime.cpp runtime/qs_runtime.h | $(BUILD)
 	$(CXX) -std=c++17 -g -O0 -pthread -I$(ROOT) tests/runtime_smoke.cpp runtime/qs_runtime.cpp -o $@
+
+# 构建并运行 runtime 完整自测（覆盖 guard region、单页/多页、underflow/overflow、UAF、quarantine、并发、global）
+runtime-test: $(BUILD)/runtime_test
+	$(BUILD)/runtime_test
+
+$(BUILD)/runtime_test: tests/runtime_test.cpp runtime/qs_runtime.cpp runtime/qs_runtime.h | $(BUILD)
+	$(CXX) -std=c++17 -g -O0 -pthread -I$(ROOT) tests/runtime_test.cpp runtime/qs_runtime.cpp -o $@
 
 baseline:
 	$(MAKE) -C $(DEMO_DIR) BUILD_DIR=$(BUILD)/quickSafe-baseline TARGET=$(BUILD)/baseline_demo
