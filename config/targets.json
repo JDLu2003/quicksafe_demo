@@ -1,0 +1,17 @@
+[
+  {
+    "file": "src/heap_case.cpp",
+    "line": 21,
+    "kind": "heap",
+    "name": "target_heap",
+    "action": "heap-replace"
+  },
+  {
+    "file": "src/stack_case.cpp",
+    "line": 8,
+    "kind": "stack",
+    "name": "target_stack",
+    "action": "stack-promote",
+    "bytes": 4096
+  }
+]
