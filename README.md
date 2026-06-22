@@ -29,12 +29,16 @@ scripts/build.sh
 tests/verify.sh
 ```
 
-The verification script builds the pass, runtime smoke test, and baseline demo. The baseline build invokes the sub-demo's ordinary `Makefile`.
+The verification script builds the pass, runtime smoke test, baseline demo, and hardened demo. The baseline build invokes the sub-demo's ordinary `Makefile`. The hardened build also invokes the same demo `Makefile`, but with `tools/quicksafe/bin` prepended to `PATH` so compiler calls are transparently intercepted by the wrapper.
 
 ## Manual Runs
 
 ```sh
 build/baseline_demo normal
+build/hardened_demo normal
+build/hardened_demo heap-overflow
+build/hardened_demo stack-overflow
+build/hardened_demo uaf
 ```
 
 ## Important Limitations

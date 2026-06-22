@@ -15,9 +15,9 @@ The goal is to demonstrate that explicitly selected allocation sites can be rout
   - building the LLVM pass artifact
   - building and running the runtime smoke test
   - building the baseline demo through the demo's own Makefile
-  - running baseline demo modes through the verification scripts
-- A transparent hardening entry point has not been implemented yet.
-- The current repository directory is not initialized as a git repository.
+  - building the hardened demo through the demo's own Makefile via compiler wrapper interception
+  - running baseline and hardened demo modes through the verification scripts
+- The current repository directory is initialized as a git repository.
 
 ## Important Paths
 
@@ -30,6 +30,7 @@ The goal is to demonstrate that explicitly selected allocation sites can be rout
 - `pass/QuickSafePass.cpp`: LLVM pass implementation.
 - `config/targets.json`: source-location target configuration for the quickSafe demo.
 - `scripts/build.sh`: top-level build script.
+- `scripts/build_hardened_wrapper.sh`: transparent hardening build entry point using compiler wrappers.
 - `scripts/run_all.sh`: top-level baseline run script.
 - `tests/verify.sh`: current verification entry point.
 - `docs/test-report.md`: current expected verification evidence.
@@ -51,12 +52,11 @@ scripts/build.sh
 tests/verify.sh
 ```
 
-Current verification builds the pass, builds and runs the runtime smoke test, builds the baseline demo through `demo/quickSafe/Makefile`, and runs baseline modes.
+Current verification builds the pass, builds and runs the runtime smoke test, builds the baseline demo through `demo/quickSafe/Makefile`, builds the hardened demo by invoking the same demo Makefile through compiler wrappers, and runs baseline and hardened modes.
 
 ## Git And Generated Files
 
-- Do not assume git history exists in this directory.
-- If git is needed, initialize it intentionally from the repository root.
+- Commit from the repository root.
 - Do not commit generated outputs from:
   - `build/`
   - `logs/`
@@ -76,4 +76,4 @@ Current verification builds the pass, builds and runs the runtime smoke test, bu
 
 ## Intended Direction For Hardening
 
-Future hardening should be introduced through a transparent compiler entry point, such as a compiler wrapper or an in-tree compiler integration. The demo project should continue to build as an ordinary project without knowing that instrumentation exists.
+Hardening should be introduced through the transparent compiler wrapper under `tools/quicksafe/`. The demo project should continue to build as an ordinary project without knowing that instrumentation exists.

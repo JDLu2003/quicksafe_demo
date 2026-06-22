@@ -4,9 +4,9 @@ CXX := clang++
 LLVM_CONFIG := llvm-config
 DEMO_DIR := $(ROOT)/demo/quickSafe
 
-.PHONY: all pass runtime-smoke baseline verify run-all clean
+.PHONY: all pass runtime-smoke baseline hardened verify run-all clean
 
-all: pass runtime-smoke baseline
+all: pass runtime-smoke baseline hardened
 
 pass: $(BUILD)/QuickSafePass.so
 
@@ -24,6 +24,9 @@ $(BUILD)/runtime_smoke: tests/runtime_smoke.cpp runtime/qs_runtime.cpp runtime/q
 
 baseline:
 	$(MAKE) -C $(DEMO_DIR) BUILD_DIR=$(BUILD)/quickSafe-baseline TARGET=$(BUILD)/baseline_demo
+
+hardened: pass
+	scripts/build_hardened_wrapper.sh
 
 verify:
 	tests/verify.sh

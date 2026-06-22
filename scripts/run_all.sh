@@ -34,3 +34,12 @@ run_ok build/baseline_demo normal
 run_ok build/baseline_demo ordinary
 run_ok build/baseline_demo concurrent
 run_ok build/baseline_demo mixed
+
+run_ok build/hardened_demo normal
+run_ok build/hardened_demo ordinary
+run_ok build/hardened_demo concurrent
+run_ok build/hardened_demo mixed
+
+run_fault build/hardened_demo heap-overflow
+run_fault build/hardened_demo stack-overflow
+run_fault build/hardened_demo uaf
