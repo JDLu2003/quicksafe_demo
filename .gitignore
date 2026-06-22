@@ -1,0 +1,6 @@
+# Build artifacts
+/build/
+/demo/quickSafe/build/
+
+# Pass and runtime logs
+/logs/*.log
