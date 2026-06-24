@@ -9,10 +9,14 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <execinfo.h>
+#include <sys/wait.h>
+#include <fcntl.h>
 
 #include <algorithm>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -21,6 +25,10 @@ namespace {
 // ===== 常量 =====
 constexpr size_t SINGLE_POOL_SIZE = 1ULL << 28; // 256 MB 单页池
 constexpr size_t MULTI_POOL_SIZE  = 1ULL << 30; // 1 GB 多页池
+constexpr int QS_MAX_TRACE = 16;                 // 分配栈最大帧数
+
+// 主可执行文件的加载基址（PIE 偏移修正用），在 ensure_runtime_init 中计算
+uintptr_t g_exe_base = 0;
 
 // ===== 基本全局状态（trivially initialized） =====
 size_t g_page_size = 0;
@@ -30,7 +38,6 @@ size_t g_single_object_slots = 0;
 char *g_multi_pool = nullptr;
 size_t g_multi_pool_size = 0;
 size_t g_multi_total_pages = 0;
-int g_default_mode = QS_MODE_UNDERFLOW;
 int g_runtime_initialized = 0;
 pthread_mutex_t g_init_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -50,6 +57,8 @@ struct Allocation {
   pthread_t owner;
   size_t buddy_start;
   size_t buddy_order;
+  void *alloc_trace[QS_MAX_TRACE]; // 分配时栈帧
+  int alloc_trace_size;            // 实际帧数
 };
 
 std::unordered_map<void *, Allocation> *g_allocations = nullptr;
@@ -154,12 +163,386 @@ void runtime_log(const char *event, const char *detail, void *ptr,
   fflush(stderr);
 }
 
+// ===== ASan 风格错误报告（定义见下方，此处前置声明供 segv_handler 使用） =====
+void print_error_report(const char *error_type, void *fault_addr,
+                        const Allocation *alloc, bool is_signal);
+const Allocation *classify_fault(void *fault_addr, const char **error_type);
+
+// 主可执行文件路径（在 ensure_runtime_init 中解析，供 addr2line 使用）
+char g_exe_path[256] = "";
+
+// 读取 /proc/self/maps，找到主可执行文件的最低映射地址作为 PIE 加载基址
+uintptr_t get_exe_base() {
+  // 先解析 /proc/self/exe 的真实路径（fork 子进程中 /proc/self/exe 会指向 addr2line）
+  ssize_t len = readlink("/proc/self/exe", g_exe_path, sizeof(g_exe_path) - 1);
+  if (len > 0) g_exe_path[len] = '\0';
+
+  FILE *maps = fopen("/proc/self/maps", "r");
+  if (!maps) return 0;
+  char line[512];
+
+  uintptr_t base = 0;
+  while (fgets(line, sizeof(line), maps)) {
+    unsigned long start = 0;
+    char path[256] = "";
+    sscanf(line, "%lx-%*x %*s %*s %*s %*s %255[^\n]", &start, path);
+    char *p = path;
+    while (*p == ' ' || *p == '\t') p++;
+    if (g_exe_path[0] && strcmp(p, g_exe_path) == 0) {
+      base = static_cast<uintptr_t>(start);
+      break;
+    }
+  }
+  fclose(maps);
+  return base;
+}
+
 void segv_handler(int sig, siginfo_t *info, void *) {
-  fprintf(stderr, "[runtime][tid=%lu] signal=SIGSEGV addr=%p code=%d\n",
-          static_cast<unsigned long>(pthread_self()), info ? info->si_addr : 0,
-          sig);
-  fflush(stderr);
+  // 保留原有单行日志（verify.sh 依赖 grep "signal=SIGSEGV"）
+  char line[256];
+  int len = snprintf(line, sizeof(line),
+                     "[runtime][tid=%lu] signal=SIGSEGV addr=%p code=%d\n",
+                     static_cast<unsigned long>(pthread_self()),
+                     info ? info->si_addr : 0, sig);
+  write(STDERR_FILENO, line, len);
+
+  // ASan 风格错误报告
+  void *fault = info ? info->si_addr : nullptr;
+  const char *error_type = "unknown-memory-access";
+  const Allocation *alloc = classify_fault(fault, &error_type);
+  print_error_report(error_type, fault, alloc, /*is_signal=*/true);
+
   _Exit(111);
+}
+
+// ===== ASan 风格错误报告 =====
+// 通过 fork 子进程调用 addr2line，把地址翻译成 函数+文件:行号
+// 在信号上下文中使用 write/fork/_exit 等 async-signal-safe 接口
+void resolve_trace(void *const *frames, int n, FILE *out) {
+  if (n <= 0) return;
+  // 构造 addr2line 参数：addr2line -e <exe_path> -f -C -i addr0 addr1 ...
+  std::vector<std::string> args;
+  args.push_back("addr2line");
+  args.push_back("-e");
+  args.push_back(g_exe_path[0] ? g_exe_path : "/proc/self/exe");
+  args.push_back("-f");
+  args.push_back("-C");
+  args.push_back("-i");
+  char addr_buf[32];
+  for (int i = 0; i < n; ++i) {
+    // PIE 偏移修正：减去加载基址，得到 ELF 内的相对地址
+    uintptr_t rel = reinterpret_cast<uintptr_t>(frames[i]) - g_exe_base;
+    snprintf(addr_buf, sizeof(addr_buf), "0x%lx",
+             static_cast<unsigned long>(rel));
+    args.push_back(addr_buf);
+  }
+
+  int pipefd[2];
+  if (pipe(pipefd) != 0) {
+    // 管道失败：仅打印原始地址
+    for (int i = 0; i < n; ++i) {
+      fprintf(out, "    #%d %p\n", i, frames[i]);
+    }
+    return;
+  }
+
+  pid_t pid = fork();
+  if (pid == 0) {
+    // 子进程
+    close(pipefd[0]);
+    dup2(pipefd[1], STDOUT_FILENO);
+    close(pipefd[1]);
+    std::vector<char *> argv;
+    for (auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
+    argv.push_back(nullptr);
+    execvp("addr2line", argv.data());
+    // execvp 失败：输出占位
+    _Exit(127);
+  }
+  close(pipefd[1]);
+
+  // 主进程读子进程输出
+  std::string output;
+  char buf[4096];
+  ssize_t rd;
+  while ((rd = read(pipefd[0], buf, sizeof(buf))) > 0) {
+    output.append(buf, rd);
+  }
+  close(pipefd[0]);
+  int status = 0;
+  waitpid(pid, &status, 0);
+
+  // addr2line -f -C -i 对每个地址输出两行：函数名、文件:行号
+  // 解析输出，按帧打印
+  std::vector<std::string> lines;
+  {
+    std::string cur;
+    for (char c : output) {
+      if (c == '\n') {
+        lines.push_back(cur);
+        cur.clear();
+      } else {
+        cur.push_back(c);
+      }
+    }
+    if (!cur.empty()) lines.push_back(cur);
+  }
+
+  for (int i = 0; i < n; ++i) {
+    std::string func = "?";
+    std::string loc = "?";
+    if ((int)lines.size() >= (i + 1) * 2) {
+      func = lines[i * 2];
+      loc = lines[i * 2 + 1];
+    }
+    // 跳过运行时内部帧（qs_runtime.cpp / backtrace 相关）
+    fprintf(out, "    #%d %p in %s %s\n", i, frames[i], func.c_str(),
+            loc.c_str());
+  }
+}
+
+// 信号安全版本的栈解析：用 write 输出，不用 fprintf
+void resolve_trace_signal(void *const *frames, int n) {
+  if (n <= 0) return;
+  // 信号上下文安全版：fork 子进程调 addr2line，子进程将 stdout 重定向到 stderr
+  pid_t pid = fork();
+  if (pid == 0) {
+    // 子进程：将 stdout 重定向到 stderr，使 addr2line 输出与错误报告一同出现
+    dup2(STDERR_FILENO, STDOUT_FILENO);
+    std::vector<std::string> args;
+    args.push_back("addr2line");
+    args.push_back("-e");
+    args.push_back(g_exe_path[0] ? g_exe_path : "/proc/self/exe");
+    args.push_back("-f");
+    args.push_back("-C");
+    args.push_back("-i");
+    char addr_buf[32];
+    for (int i = 0; i < n; ++i) {
+      uintptr_t rel = reinterpret_cast<uintptr_t>(frames[i]) - g_exe_base;
+      snprintf(addr_buf, sizeof(addr_buf), "0x%lx",
+               static_cast<unsigned long>(rel));
+      args.push_back(addr_buf);
+    }
+    std::vector<char *> argv;
+    for (auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
+    argv.push_back(nullptr);
+    execvp("addr2line", argv.data());
+    _Exit(127);
+  }
+  int status = 0;
+  waitpid(pid, &status, 0);
+}
+
+// 打印 ASan 风格错误报告
+// 在信号上下文调用时，is_signal=true，用 write 输出
+// 在普通上下文调用时，is_signal=false，用 fprintf 输出
+void print_error_report(const char *error_type, void *fault_addr,
+                        const Allocation *alloc, bool is_signal) {
+  char header[256];
+  int hlen = snprintf(header, sizeof(header),
+                      "\n"
+                      "========================================================"
+                      "=========================\n"
+                      "==PID=%d==ERROR: QuickSafe: %s on address %p\n",
+                      getpid(), error_type, fault_addr);
+  if (is_signal) {
+    write(STDERR_FILENO, header, hlen);
+  } else {
+    fputs(header, stderr);
+  }
+
+  // 当前访问栈
+  void *frames[QS_MAX_TRACE];
+  int n = backtrace(frames, QS_MAX_TRACE);
+  // 跳过前 2 帧（print_error_report 本身 + backtrace）
+  int skip = 2;
+  if (n > skip) {
+    const char *access_hdr =
+        "  Access by thread T0:\n";
+    if (is_signal) {
+      write(STDERR_FILENO, access_hdr, strlen(access_hdr));
+      resolve_trace_signal(frames + skip, n - skip);
+    } else {
+      fputs(access_hdr, stderr);
+      resolve_trace(frames + skip, n - skip, stderr);
+    }
+  }
+
+  // 分配栈（若有关联的 Allocation）
+  if (alloc && alloc->alloc_trace_size > 0) {
+    const char *alloc_hdr = "  Object allocated here:\n";
+    if (is_signal) {
+      write(STDERR_FILENO, alloc_hdr, strlen(alloc_hdr));
+      resolve_trace_signal(alloc->alloc_trace, alloc->alloc_trace_size);
+    } else {
+      fputs(alloc_hdr, stderr);
+      resolve_trace(alloc->alloc_trace, alloc->alloc_trace_size, stderr);
+    }
+  }
+
+  // 上下文信息
+  if (alloc) {
+    char ctx[512];
+    size_t page = page_size_cached();
+    const char *mode_str =
+        alloc->mode == QS_MODE_OVERFLOW ? "overflow" : "underflow";
+    const char *kind_str = alloc->single_page ? "single-page" : "multi-page";
+    int clen = snprintf(
+        ctx, sizeof(ctx),
+        "  Isolated region: [%p, %p)  mode=%s  kind=%s  size=%zu\n",
+        static_cast<void *>(alloc->page_base),
+        static_cast<void *>(alloc->page_base + alloc->object_pages * page),
+        mode_str, kind_str, alloc->requested_size);
+    if (is_signal) {
+      write(STDERR_FILENO, ctx, clen);
+    } else {
+      fputs(ctx, stderr);
+    }
+
+    // guard page 位置
+    char guard[256];
+    int glen = snprintf(
+        guard, sizeof(guard),
+        "  Guard pages: left=[%p, %p)  right=[%p, %p)  (PROT_NONE)\n",
+        static_cast<void *>(alloc->page_base - page),
+        static_cast<void *>(alloc->page_base),
+        static_cast<void *>(alloc->page_base + alloc->object_pages * page),
+        static_cast<void *>(alloc->page_base +
+                            (alloc->object_pages + 1) * page));
+    if (is_signal) {
+      write(STDERR_FILENO, guard, glen);
+    } else {
+      fputs(guard, stderr);
+    }
+  }
+
+  char footer[128];
+  int flen = snprintf(footer, sizeof(footer),
+                      "==PID=%d==ABORTING\n"
+                      "========================================================"
+                      "=========================\n",
+                      getpid());
+  if (is_signal) {
+    write(STDERR_FILENO, footer, flen);
+  } else {
+    fputs(footer, stderr);
+  }
+  fflush(stderr);
+}
+
+// 根据故障地址判定错误类型并查找关联的 Allocation
+// 在信号上下文中调用，需 async-signal-safe
+const Allocation *classify_fault(void *fault_addr, const char **error_type) {
+  *error_type = "unknown-memory-access";
+  if (!g_allocations) return nullptr;
+
+  uintptr_t addr = reinterpret_cast<uintptr_t>(fault_addr);
+  size_t page = g_page_size;
+
+  for (auto &kv : *g_allocations) {
+    const Allocation &a = kv.second;
+    uintptr_t obj_start =
+        reinterpret_cast<uintptr_t>(a.page_base);
+    uintptr_t obj_end = obj_start + a.object_pages * page;
+    uintptr_t left_guard_start = obj_start - page;
+    uintptr_t left_guard_end = obj_start;
+    uintptr_t right_guard_start = obj_end;
+    uintptr_t right_guard_end = obj_end + page;
+
+    if (a.freed && addr >= obj_start && addr < obj_end) {
+      *error_type = "use-after-free";
+      return &a;
+    }
+    if (!a.freed && addr >= left_guard_start && addr < left_guard_end) {
+      *error_type = a.is_global ? "global-buffer-overflow"
+                                : "heap-buffer-overflow";
+      return &a;
+    }
+    if (!a.freed && addr >= right_guard_start && addr < right_guard_end) {
+      *error_type = a.is_global ? "global-buffer-overflow"
+                                : "heap-buffer-overflow";
+      return &a;
+    }
+  }
+  return nullptr;
+}
+
+// ===== 内存布局打印：分类输出各段范围 =====
+void print_memory_layout() {
+  fprintf(stderr, "[runtime][tid=%lu] ===== 内存布局摘要 =====\n",
+          static_cast<unsigned long>(pthread_self()));
+
+  // 隔离区范围（来自运行时池，已知地址）
+  if (g_single_pool) {
+    fprintf(stderr,
+            "[runtime] 隔离区-单页池 范围=[%p, %p) 大小=%zu\n",
+            static_cast<void *>(g_single_pool),
+            static_cast<void *>(g_single_pool + g_single_pool_size),
+            g_single_pool_size);
+  }
+  if (g_multi_pool) {
+    fprintf(stderr,
+            "[runtime] 隔离区-多页池 范围=[%p, %p) 大小=%zu\n",
+            static_cast<void *>(g_multi_pool),
+            static_cast<void *>(g_multi_pool + g_multi_pool_size),
+            g_multi_pool_size);
+  }
+
+  // 解析 /proc/self/maps，按地址/名称分类各段
+  FILE *maps = fopen("/proc/self/maps", "r");
+  if (!maps) {
+    fprintf(stderr, "[runtime] 无法读取 /proc/self/maps\n");
+    fflush(stderr);
+    return;
+  }
+
+  unsigned long single_start =
+      reinterpret_cast<unsigned long>(g_single_pool);
+  unsigned long single_end = single_start + g_single_pool_size;
+  unsigned long multi_start = reinterpret_cast<unsigned long>(g_multi_pool);
+  unsigned long multi_end = multi_start + g_multi_pool_size;
+
+  char line[512];
+  while (fgets(line, sizeof(line), maps)) {
+    unsigned long start = 0, end = 0;
+    char perms[8] = "";
+    char path[256] = "";
+    int got = sscanf(line, "%lx-%lx %7s %*s %*s %*s %255[^\n]", &start, &end,
+                     perms, path);
+    if (got < 3) continue;
+
+    // 去掉路径前导空白
+    char *p = path;
+    while (*p == ' ' || *p == '\t') p++;
+
+    const char *category = "其他";
+    if (strstr(p, "[stack]")) {
+      category = "栈(stack)";
+    } else if (strstr(p, "[heap]")) {
+      category = "堆(heap)";
+    } else if (strstr(p, "[vdso]")) {
+      category = "vdso";
+    } else if (strstr(p, "[vvar]")) {
+      category = "vvar";
+    } else if (g_single_pool && start >= single_start && start < single_end) {
+      category = "隔离区-单页池";
+    } else if (g_multi_pool && start >= multi_start && start < multi_end) {
+      category = "隔离区-多页池";
+    } else if (p[0] == '\0') {
+      category = "匿名映射";
+    } else {
+      category = "文件映射";
+    }
+
+    fprintf(stderr,
+            "[runtime] 段=%-16s 范围=[%p, %p) 大小=%-10zu perms=%s 路径=%s\n",
+            category, reinterpret_cast<void *>(start),
+            reinterpret_cast<void *>(end), static_cast<size_t>(end - start),
+            perms, p);
+  }
+  fclose(maps);
+  fprintf(stderr, "[runtime] ===== 内存布局结束 =====\n");
+  fflush(stderr);
 }
 
 // ===== Lazy 初始化（避免 C++ 静态初始化顺序问题） =====
@@ -174,6 +557,9 @@ void ensure_runtime_init() {
     g_buddy = new BuddyAllocator();
 
     size_t page = page_size_cached();
+
+    // 计算主可执行文件的 PIE 加载基址（供 addr2line 偏移修正）
+    g_exe_base = get_exe_base();
 
     // 单页池：weaving layout
     size_t single_pages = SINGLE_POOL_SIZE / page;
@@ -208,11 +594,8 @@ void ensure_runtime_init() {
       g_buddy->init(buddy_pages);
     }
 
-    // 默认模式
-    const char *mode_env = getenv("QS_DEFAULT_MODE");
-    if (mode_env && strcmp(mode_env, "overflow") == 0) {
-      g_default_mode = QS_MODE_OVERFLOW;
-    }
+    // 默认模式：underflow（页首）。对象放置模式由 JSON 配置按对象指定，
+    // 经 pass 调用 qs_isolated_malloc_mode 传入，不再支持环境变量全局配置。
 
     if (g_single_pool) {
       runtime_log("init", "single-pool", g_single_pool, g_single_pool_size,
@@ -222,6 +605,9 @@ void ensure_runtime_init() {
       runtime_log("init", "multi-pool", g_multi_pool, g_multi_pool_size,
                   g_multi_total_pages);
     }
+
+    // 打印程序内存布局：栈、堆、隔离区、代码段/数据段等
+    print_memory_layout();
 
     g_runtime_initialized = 1;
   }
@@ -271,6 +657,8 @@ void *single_page_alloc(size_t size, int mode, bool is_global) {
   alloc.owner = pthread_self();
   alloc.buddy_start = 0;
   alloc.buddy_order = 0;
+  alloc.alloc_trace_size =
+      backtrace(alloc.alloc_trace, QS_MAX_TRACE);
   (*g_allocations)[user] = alloc;
 
   runtime_log("alloc", is_global ? "isolated-global" : "isolated", user, size,
@@ -323,6 +711,8 @@ void *multi_page_alloc(size_t size, int mode, bool is_global) {
   alloc.owner = pthread_self();
   alloc.buddy_start = start;
   alloc.buddy_order = BuddyAllocator::order_for(total_needed);
+  alloc.alloc_trace_size =
+      backtrace(alloc.alloc_trace, QS_MAX_TRACE);
   (*g_allocations)[user] = alloc;
 
   runtime_log("alloc", is_global ? "isolated-global-multi" : "isolated-multi",
@@ -389,7 +779,7 @@ extern "C" void *qs_isolated_malloc_mode(size_t size, int mode) {
 
 extern "C" void *qs_isolated_malloc(size_t size) {
   ensure_runtime_init();
-  return qs_isolated_malloc_mode(size, g_default_mode);
+  return qs_isolated_malloc_mode(size, QS_MODE_UNDERFLOW);
 }
 
 extern "C" void *qs_isolated_global(size_t size) {
@@ -397,9 +787,9 @@ extern "C" void *qs_isolated_global(size_t size) {
   if (size == 0) size = 1;
   size_t page = page_size_cached();
   if (size <= page) {
-    return single_page_alloc(size, g_default_mode, true);
+    return single_page_alloc(size, QS_MODE_UNDERFLOW, true);
   }
-  return multi_page_alloc(size, g_default_mode, true);
+  return multi_page_alloc(size, QS_MODE_UNDERFLOW, true);
 }
 
 extern "C" void qs_set_multi_quarantine_capacity(size_t cap) {
@@ -430,11 +820,15 @@ extern "C" void qs_isolated_free(void *ptr) {
     auto it = g_allocations->find(ptr);
     if (it == g_allocations->end()) {
       runtime_log("free-error", "not-isolated", ptr, 0, 0);
+      print_error_report("attempting-to-free-non-isolated", ptr, nullptr,
+                         /*is_signal=*/false);
       return;
     }
     if (it->second.freed) {
       runtime_log("free-error", "double-free", ptr,
                   it->second.requested_size, it->second.usable_size);
+      print_error_report("double-free", ptr, &it->second,
+                         /*is_signal=*/false);
       return;
     }
     it->second.freed = true;

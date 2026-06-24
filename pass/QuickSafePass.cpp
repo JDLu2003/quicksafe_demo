@@ -29,6 +29,7 @@ struct Target {
   std::string name;
   std::string action;
   uint64_t bytes = 0;
+  int mode = 0; // 0=underflow（页首）, 1=overflow（页尾）
   bool matched = false;
 };
 
@@ -60,6 +61,7 @@ std::vector<Target> load_targets() {
   std::regex name_re("\"name\"\\s*:\\s*\"([^\"]+)\"");
   std::regex action_re("\"action\"\\s*:\\s*\"([^\"]+)\"");
   std::regex bytes_re("\"bytes\"\\s*:\\s*([0-9]+)");
+  std::regex mode_re("\"mode\"\\s*:\\s*\"([^\"]+)\"");
 
   for (auto it = std::sregex_iterator(text.begin(), text.end(), object_re);
        it != std::sregex_iterator(); ++it) {
@@ -83,6 +85,14 @@ std::vector<Target> load_targets() {
     }
     if (std::regex_search(obj, match, bytes_re)) {
       target.bytes = static_cast<uint64_t>(std::stoull(match[1]));
+    }
+    if (std::regex_search(obj, match, mode_re)) {
+      std::string mode_str = match[1];
+      if (mode_str == "overflow") {
+        target.mode = 1;
+      } else if (mode_str == "underflow") {
+        target.mode = 0;
+      }
     }
     if (!target.file.empty() && target.line != 0 && !target.kind.empty()) {
       targets.push_back(target);
@@ -181,7 +191,8 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
     Type *size_ty = Type::getInt64Ty(ctx);
     PointerType *ptr_ty = PointerType::getUnqual(ctx);
     FunctionCallee isolated_malloc =
-        module.getOrInsertFunction("qs_isolated_malloc", ptr_ty, size_ty);
+        module.getOrInsertFunction("qs_isolated_malloc_mode", ptr_ty, size_ty,
+                                    Type::getInt32Ty(ctx));
     FunctionCallee isolated_free =
         module.getOrInsertFunction("qs_isolated_free", Type::getVoidTy(ctx),
                                    ptr_ty);
@@ -219,7 +230,10 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
       if (size->getType() != size_ty) {
         size = builder.CreateZExtOrTrunc(size, size_ty);
       }
-      CallInst *replacement = builder.CreateCall(isolated_malloc, {size});
+      Value *mode_val = ConstantInt::get(Type::getInt32Ty(ctx),
+                                          target ? target->mode : 0);
+      CallInst *replacement =
+          builder.CreateCall(isolated_malloc, {size, mode_val});
       replacement->setDebugLoc(call->getDebugLoc());
       call->replaceAllUsesWith(replacement);
       call->eraseFromParent();
@@ -250,7 +264,10 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
       Target *target = find_stack_target(targets, *alloca, bytes);
       IRBuilder<> builder(alloca);
       Value *size = ConstantInt::get(size_ty, bytes);
-      CallInst *replacement = builder.CreateCall(isolated_malloc, {size});
+      Value *mode_val = ConstantInt::get(Type::getInt32Ty(ctx),
+                                          target ? target->mode : 0);
+      CallInst *replacement =
+          builder.CreateCall(isolated_malloc, {size, mode_val});
       replacement->setDebugLoc(alloca->getDebugLoc());
       alloca->replaceAllUsesWith(replacement);
 
