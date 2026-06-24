@@ -1,7 +1,7 @@
 ROOT := $(CURDIR)
 BUILD := $(ROOT)/build
-CXX := clang++
-LLVM_CONFIG := llvm-config
+CXX ?= clang++
+LLVM_CONFIG ?= llvm-config
 DEMO_DIR := $(ROOT)/demo/quickSafe
 
 # 生成物路径（精细化登记，不使用通配符）
