@@ -84,6 +84,9 @@ Hardening should be introduced through the transparent compiler wrapper under `t
 
 在 Makefile 中使用中文对命令进行说明
 
+- 在用户需要执行的命令中，禁止使用任何重定向（`>`、`>>`、`2>&1`、`&>` 等）来保存日志。日志落盘必须由脚本或 Makefile target 内部完成，用户只负责触发执行。
+- 禁止在命令行直接输入复杂的 shell 命令（管道串、`&&`/`;` 链、for 循环、命令替换嵌套等）。复杂逻辑必须固化为 `scripts/` 下的脚本或 Makefile target，用户只执行 `make <target>` 或单个脚本调用。
+
 ## 中文
 
 使用中文对文档进行说明
