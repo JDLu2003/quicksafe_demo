@@ -32,8 +32,9 @@ $(BUILD)/runtime_test: tests/runtime_test.cpp runtime/qs_runtime.cpp runtime/qs_
 baseline:
 	$(MAKE) -C $(DEMO_DIR) BUILD_DIR=$(BUILD)/quickSafe-baseline TARGET=$(BUILD)/baseline_demo
 
+# 加固构建: 经统一脚本以配置 JSON 路径为输入，透明拦截编译器
 hardened: pass
-	scripts/build_hardened_wrapper.sh
+	scripts/build_hardened.sh config/targets.json
 
 verify:
 	tests/verify.sh
