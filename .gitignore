@@ -4,3 +4,11 @@
 
 # Pass and runtime logs
 /logs/
+
+# Documentation
+/docs/
+
+# Test build artifacts
+/tests/test_hardened
+/tests/test_pass.log
+/tests/test_run.log

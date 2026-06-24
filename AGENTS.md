@@ -1,82 +1,73 @@
 # AGENTS.md
 
-## Project Goal
+## 项目目标
 
-This repository implements a custom demo for directed memory object isolation.
+本仓库产出三个文件，用于对任意 C/C++ 项目进行定向内存对象隔离加固：
 
-The goal is to demonstrate that explicitly selected allocation sites can be routed to an isolated allocator while ordinary heap and stack objects remain on their normal paths. The demo must cover heap objects, stack objects, ordinary objects, target objects, cross-file flows, callback-style access, multiple release paths, and concurrent execution.
+1. `QuickSafePass.so` — LLVM Pass 插件，编译期被 `clang`/`clang++` 通过 `-fpass-plugin=` 加载，重写目标分配点
+2. `libqs_runtime.a` — 隔离分配器静态库，链接进目标程序提供 `qs_isolated_malloc_mode`/`qs_free`/`qs_isolated_free` 等符号
+3. `example.json` — 示例配置文件，演示目标分配点配置格式
 
-## Current Status
+## 当前状态
 
-- `demo/quickSafe/` is a standalone demo project.
-- The demo source code and demo build system are independent from compiler pass and runtime implementation details.
-- The demo builds through its own `Makefile`.
-- The top-level build currently supports:
-  - building the LLVM pass artifact
-  - building and running the runtime smoke test
-  - building the baseline demo through the demo's own Makefile
-  - building the hardened demo through the demo's own Makefile via compiler wrapper interception
-  - running baseline and hardened demo modes through the verification scripts
-- The current repository directory is initialized as a git repository.
+- 根项目仅产出上述三个文件，不涉及 demo 的编译、运行或验证逻辑
+- `make build` 在 `build/` 目录下产出三个文件（仅当前机器架构）
+- `tests/` 目录包含独立的测试程序（单一 C 文件 + Makefile），验证 pass 和 runtime 协同工作
+- demo 项目（`demo/quickSafe/`、`demo/vulnerability_demo_c/`）独立管理自身的构建和运行逻辑
+- `docs/` 目录在 git 中忽略
+- `scripts/` 和 `config/` 目录已删除
 
-## Important Paths
+## 重要路径
 
-- `TASKS.md`: original project task description and acceptance goals.
-- `README.md`: repository overview and current build instructions.
-- `demo/quickSafe/README.md`: standalone demo description, bug modes, and demo-local build instructions.
-- `demo/quickSafe/Makefile`: ordinary demo build system. It must stay independent from pass/runtime details.
-- `demo/quickSafe/src/`: demo source code.
-- `runtime/`: isolated allocator runtime and runtime smoke target.
-- `pass/QuickSafePass.cpp`: LLVM pass implementation.
-- `config/targets.json`: source-location target configuration for the quickSafe demo.
-- `scripts/build.sh`: top-level build script.
-- `scripts/build_hardened_wrapper.sh`: transparent hardening build entry point using compiler wrappers.
-- `scripts/run_all.sh`: top-level baseline run script.
-- `tests/verify.sh`: current verification entry point.
-- `docs/test-report.md`: current expected verification evidence.
-- `docs/superpowers/specs/`: design notes.
-- `docs/superpowers/plans/`: implementation notes.
+- `Makefile`：根项目构建入口，`make build` 产出三个文件
+- `pass/QuickSafePass.cpp`：LLVM Pass 实现
+- `runtime/qs_runtime.cpp` + `runtime/qs_runtime.h`：隔离分配器实现
+- `tests/test.c`：测试源文件（单一 C 文件，与 demo 无关）
+- `tests/Makefile`：测试构建和运行入口
+- `build/`：构建产物目录（gitignore）
+- `demo/quickSafe/`：独立 demo 项目，有自己的 Makefile
+- `demo/vulnerability_demo_c/`：独立 C demo 项目
+- `tools/quicksafe/`：编译器 wrapper（可选，demo 可直接使用 flag 替代）
 
-## Build And Verification
-
-Use:
+## 构建方式
 
 ```sh
-make verify
+make build
 ```
 
-or:
+产出：
+- `build/QuickSafePass.so`
+- `build/libqs_runtime.a`
+- `build/example.json`
+
+## 测试方式
 
 ```sh
-scripts/build.sh
-tests/verify.sh
+cd tests
+make all
+make run
 ```
 
-Current verification builds the pass, builds and runs the runtime smoke test, builds the baseline demo through `demo/quickSafe/Makefile`, builds the hardened demo by invoking the same demo Makefile through compiler wrappers, and runs baseline and hardened modes.
+测试流程：编译 `test.c`（注入 Pass + 链接 Runtime）→ 运行 → 校验 Pass 重写日志和程序退出码。
 
-## Git And Generated Files
+## 外部项目使用方式
 
-- Commit from the repository root.
-- Do not commit generated outputs from:
+将三个文件放置到外部项目中，使用以下命令编译加固后的程序：
+
+```sh
+QS_TARGET_CONFIG=<配置文件路径> \
+clang -fpass-plugin=<QuickSafePass.so 路径> -Xclang -disable-O0-optnone \
+  -g -O0 <源文件> -o <输出> <libqs_runtime.a 路径> -lstdc++ -lpthread
+```
+
+## Git 与生成文件
+
+- 从仓库根目录提交
+- 不提交以下目录的生成产物：
   - `build/`
   - `logs/`
   - `demo/quickSafe/build/`
-- Add or maintain `.gitignore` before committing generated build artifacts.
-
-## Hard Requirements For Future Work
-
-- Do not add compiler pass flags to `demo/quickSafe/Makefile`.
-- Do not add runtime library references to `demo/quickSafe/Makefile`.
-- Do not include `runtime/qs_runtime.h` from files under `demo/quickSafe/src/`.
-- Do not call `qs_*` runtime APIs from files under `demo/quickSafe/src/`.
-- Do not add `hardened` targets to the demo-local Makefile.
-- Do not make the demo source code depend on pass-specific macros, attributes, headers, or build variables.
-- Do not implement hardening by directly enumerating `demo/quickSafe/src/*.cpp` in the top-level Makefile.
-- Do not implement hardening by adding `-fpass-plugin` directly to the demo build system.
-
-## Intended Direction For Hardening
-
-Hardening should be introduced through the transparent compiler wrapper under `tools/quicksafe/`. The demo project should continue to build as an ordinary project without knowing that instrumentation exists.
+  - `docs/`（已在 .gitignore 中忽略）
 
 ## 执行要求
 
@@ -85,7 +76,7 @@ Hardening should be introduced through the transparent compiler wrapper under `t
 在 Makefile 中使用中文对命令进行说明
 
 - 在用户需要执行的命令中，禁止使用任何重定向（`>`、`>>`、`2>&1`、`&>` 等）来保存日志。日志落盘必须由脚本或 Makefile target 内部完成，用户只负责触发执行。
-- 禁止在命令行直接输入复杂的 shell 命令（管道串、`&&`/`;` 链、for 循环、命令替换嵌套等）。复杂逻辑必须固化为 `scripts/` 下的脚本或 Makefile target，用户只执行 `make <target>` 或单个脚本调用。
+- 禁止在命令行直接输入复杂的 shell 命令（管道串、`&&`/`;` 链、for 循环、命令替换嵌套等）。复杂逻辑必须固化为 Makefile target，用户只执行 `make <target>`。
 
 ## 中文
 

@@ -2,64 +2,54 @@ ROOT := $(CURDIR)
 BUILD := $(ROOT)/build
 CXX ?= clang++
 LLVM_CONFIG ?= llvm-config
-DEMO_DIR := $(ROOT)/demo/quickSafe
 
-# 生成物路径（精细化登记，不使用通配符）
-PASS_SO           := $(BUILD)/QuickSafePass.so
-RUNTIME_OBJ       := $(BUILD)/qs_runtime.o
-RUNTIME_LIB       := $(BUILD)/libqs_runtime.a
-SMOKE_BIN         := $(BUILD)/runtime_smoke
-TEST_BIN          := $(BUILD)/runtime_test
-BASELINE_BIN      := $(BUILD)/baseline_demo
-HARDENED_BIN      := $(BUILD)/hardened_demo
-BASELINE_SUBDIR   := $(BUILD)/quickSafe-baseline
-HARDENED_SUBDIR   := $(BUILD)/quickSafe-hardened
-VULC_HEAP_SUBDIR  := $(BUILD)/vulnerability_demo_c-hardened
-VULC_HEAP_BIN     := $(BUILD)/vulnerability_demo_c_hardened
-VULC_THREE_SUBDIR := $(BUILD)/vulnerability_demo_c-three-hardened
-VULC_THREE_BIN    := $(BUILD)/vulnerability_demo_c_three_hardened
+# 当前机器架构（仅本机构建，不支持交叉编译）
+ARCH := $(shell uname -m)
 
-.PHONY: all pass runtime-smoke runtime-test baseline hardened verify run-all clean
+# 产出文件（build/ 下只放这三个文件）
+PASS_SO := $(BUILD)/QuickSafePass.so
+RUNTIME_LIB := $(BUILD)/libqs_runtime.a
+EXAMPLE_JSON := $(BUILD)/example.json
 
-all: pass runtime-smoke baseline hardened
+.PHONY: build clean
 
-pass: $(BUILD)/QuickSafePass.so
+# 构建全部产出：Pass 插件 + Runtime 静态库 + 示例配置
+build: $(PASS_SO) $(RUNTIME_LIB) $(EXAMPLE_JSON)
+	@echo ""
+	@echo "[build] 全部构建完成（架构: $(ARCH)）"
+	@echo "[build]   Pass 插件:   $(PASS_SO)"
+	@echo "[build]   Runtime 库:  $(RUNTIME_LIB)"
+	@echo "[build]   示例配置:    $(EXAMPLE_JSON)"
 
 $(BUILD):
+	@echo "[build] 创建输出目录: $(BUILD)"
 	mkdir -p $@
 
-$(BUILD)/QuickSafePass.so: pass/QuickSafePass.cpp | $(BUILD)
+# 构建 LLVM Pass 插件（当前机器架构，编译期被 clang++ 通过 -fpass-plugin= 加载）
+$(PASS_SO): pass/QuickSafePass.cpp | $(BUILD)
+	@echo "[build] 编译 Pass 插件（源: pass/QuickSafePass.cpp）"
 	$(CXX) -std=c++17 -fPIC -shared $< -o $@ $$($(LLVM_CONFIG) --cxxflags --ldflags --libs core passes support)
+	@echo "[build] Pass 插件构建完成: $@"
 
-runtime-smoke: $(BUILD)/runtime_smoke
-	$(BUILD)/runtime_smoke
+# 构建隔离分配器静态库（当前机器架构，链接进目标程序提供 qs_isolated_malloc_mode/qs_free 等符号）
+$(RUNTIME_LIB): runtime/qs_runtime.cpp runtime/qs_runtime.h | $(BUILD)
+	@echo "[build] 编译 Runtime 源文件（源: runtime/qs_runtime.cpp）"
+	$(CXX) -std=c++17 -g -O0 -pthread -c runtime/qs_runtime.cpp -o $(BUILD)/qs_runtime.o
+	@echo "[build] 归档为静态库: $@"
+	ar rcs $@ $(BUILD)/qs_runtime.o
+	@echo "[build] Runtime 静态库构建完成: $@"
 
-$(BUILD)/runtime_smoke: tests/runtime_smoke.cpp runtime/qs_runtime.cpp runtime/qs_runtime.h | $(BUILD)
-	$(CXX) -std=c++17 -g -O0 -pthread -I$(ROOT) tests/runtime_smoke.cpp runtime/qs_runtime.cpp -o $@
+# 生成示例配置文件（供 tests/test.c 使用，演示目标分配点配置格式）
+$(EXAMPLE_JSON): | $(BUILD)
+	@echo "[build] 生成示例配置文件: $@"
+	@printf '%s\n' \
+	  '[' \
+	  '  {"file":"test.c","line":6,"kind":"heap","name":"target_heap","action":"heap-replace","mode":"underflow"},' \
+	  '  {"file":"test.c","line":9,"kind":"stack","name":"target_stack","action":"stack-promote","bytes":4096,"mode":"underflow"}' \
+	  ']' > $@
+	@echo "[build] 示例配置生成完成: $@"
 
-# 构建并运行 runtime 完整自测（覆盖 guard region、单页/多页、underflow/overflow、UAF、quarantine、并发、global）
-runtime-test: $(BUILD)/runtime_test
-	$(BUILD)/runtime_test
-
-$(BUILD)/runtime_test: tests/runtime_test.cpp runtime/qs_runtime.cpp runtime/qs_runtime.h | $(BUILD)
-	$(CXX) -std=c++17 -g -O0 -pthread -I$(ROOT) tests/runtime_test.cpp runtime/qs_runtime.cpp -o $@
-
-baseline:
-	$(MAKE) -C $(DEMO_DIR) BUILD_DIR=$(BUILD)/quickSafe-baseline TARGET=$(BUILD)/baseline_demo
-
-# 加固构建: 经统一脚本以配置 JSON 路径为输入，透明拦截编译器
-hardened: pass
-	scripts/build_hardened.sh config/targets.json
-
-verify:
-	tests/verify.sh
-
-run-all:
-	scripts/run_all.sh
-
-# 清理顶层生成的动态链接库/静态库/目标文件/可执行及中间目录，保留日志供审计
+# 清理全部构建产物
 clean:
-	rm -f $(PASS_SO) $(RUNTIME_OBJ) $(RUNTIME_LIB) $(SMOKE_BIN) $(TEST_BIN) \
-	      $(BASELINE_BIN) $(HARDENED_BIN)
-	rm -rf $(BASELINE_SUBDIR) $(HARDENED_SUBDIR) $(VULC_HEAP_SUBDIR) $(VULC_HEAP_BIN) \
-	       $(VULC_THREE_SUBDIR) $(VULC_THREE_BIN)
+	@echo "[build] 清理构建目录: $(BUILD)"
+	rm -rf $(BUILD)
