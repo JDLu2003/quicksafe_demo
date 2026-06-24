@@ -34,7 +34,9 @@ make pass
 clang++ -std=c++17 -g -O0 -pthread -c runtime/qs_runtime.cpp -o build/qs_runtime.o
 ar rcs build/libqs_runtime.a build/qs_runtime.o
 
-PASS_LOG="logs/${LOG_NAME}.log"
+# 日志文件名包含时间戳，保留历史供审计
+TS="$(date +%Y%m%d-%H%M%S)"
+PASS_LOG="logs/${LOG_NAME}-${TS}.log"
 
 rm -rf "$BUILD_SUBDIR" "$TARGET"
 
