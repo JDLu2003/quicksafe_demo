@@ -4,6 +4,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# 取指定前缀的最新时间戳日志（不依赖固定文件名）
+latest_log() {
+  ls -t "$1"-*.log 2>/dev/null | head -1
+}
+
 scripts/build.sh
 scripts/run_all.sh
 
@@ -22,14 +27,14 @@ require_log() {
   fi
 }
 
-require_log "rewrite heap name=target_heap" logs/pass.log
-require_log "rewrite stack name=target_stack" logs/pass.log
-require_log "rewrite free" logs/pass.log
-require_log "alloc isolated" logs/hardened_demo-normal.log
-require_log "free ordinary" logs/hardened_demo-normal.log
-require_log "signal=SIGSEGV" logs/hardened_demo-heap-overflow.log
-require_log "signal=SIGSEGV" logs/hardened_demo-stack-overflow.log
-require_log "signal=SIGSEGV" logs/hardened_demo-uaf.log
-require_log "concurrent-complete" logs/hardened_demo-concurrent.log
+require_log "rewrite heap name=target_heap" "$(latest_log logs/pass)"
+require_log "rewrite stack name=target_stack" "$(latest_log logs/pass)"
+require_log "rewrite free" "$(latest_log logs/pass)"
+require_log "alloc isolated" "$(latest_log logs/hardened_demo-normal)"
+require_log "free ordinary" "$(latest_log logs/hardened_demo-normal)"
+require_log "signal=SIGSEGV" "$(latest_log logs/hardened_demo-heap-overflow)"
+require_log "signal=SIGSEGV" "$(latest_log logs/hardened_demo-stack-overflow)"
+require_log "signal=SIGSEGV" "$(latest_log logs/hardened_demo-uaf)"
+require_log "concurrent-complete" "$(latest_log logs/hardened_demo-concurrent)"
 
 echo "VERIFY_OK quickSafe transparent wrapper hardening"
