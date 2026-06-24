@@ -6,10 +6,13 @@ cd "$ROOT"
 
 mkdir -p logs
 
+# 日志文件名包含时间戳，保留历史供审计
+TS="$(date +%Y%m%d-%H%M%S)"
+
 run_ok() {
   local bin="$1"
   local mode="$2"
-  local log="logs/$(basename "$bin")-${mode}.log"
+  local log="logs/$(basename "$bin")-${mode}-${TS}.log"
   "$bin" "$mode" >"$log" 2>&1
   echo "OK $bin $mode -> $log"
 }
@@ -17,7 +20,7 @@ run_ok() {
 run_fault() {
   local bin="$1"
   local mode="$2"
-  local log="logs/$(basename "$bin")-${mode}.log"
+  local log="logs/$(basename "$bin")-${mode}-${TS}.log"
   set +e
   "$bin" "$mode" >"$log" 2>&1
   local status=$?
