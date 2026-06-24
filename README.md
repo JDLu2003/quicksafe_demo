@@ -1,90 +1,126 @@
-# quickSafe 定向内存对象隔离 Demo
+# QuickSafe
 
-本仓库实现定向内存对象隔离的原型：将显式选定的分配点路由到带 guard page 的隔离分配器，普通堆/栈对象保持原路径。demo 覆盖堆对象、栈对象、普通对象、目标对象、跨文件流、回调式访问、多释放路径与并发执行。
+## 项目简介
+
+QuickSafe 是一个定向内存对象隔离加固工具。它由两部分组成：
+
+1. **LLVM Pass 插件**（`QuickSafePass.so`）——在编译期扫描源程序的 LLVM IR，按配置文件指定的"文件:行号"找到目标分配点（堆 `malloc` 或栈 `alloca`），将其重写为对隔离分配器的调用。所有 `free` 调用也会被改写为统一的 `qs_free`，由运行时判断走隔离路径还是普通路径。
+
+2. **隔离分配器运行时**（`libqs_runtime.a`）——提供 `qs_isolated_malloc_mode` / `qs_free` / `qs_isolated_free` 的实现。隔离对象被放置在带保护页的内存池中（单页池采用交错布局，多页池采用 buddy 分配），越界访问或释放后使用会触发 `SIGSEGV`，从而将漏洞利用转化为可观测的崩溃。
+
+这两个文件协同工作：Pass 负责在编译期改写 IR，Runtime 负责在运行期提供隔离分配与保护。源程序本身不需要任何修改，也不需要包含任何 QuickSafe 头文件。
+
+## 产出文件
+
+在项目根目录执行 `make build` 后，`build/` 目录下产出三个文件：
+
+| 文件 | 作用 | 使用阶段 |
+|------|------|----------|
+| `QuickSafePass.so` | LLVM Pass 插件，重写目标分配点 | 编译期，被 `clang`/`clang++` 通过 `-fpass-plugin=` 加载 |
+| `libqs_runtime.a` | 隔离分配器静态库 | 链接期，追加在链接命令末尾，提供 `qs_*` 符号 |
+| `example.json` | 示例目标配置 | 编译期，通过 `QS_TARGET_CONFIG` 环境变量传递给 Pass |
+
+## 如何使用这两个文件
+
+### 第 1 步：构建产出
+
+```sh
+make build
+```
+
+产出 `build/QuickSafePass.so`、`build/libqs_runtime.a`、`build/example.json`。
+
+### 第 2 步：编写目标配置文件
+
+配置文件是一个 JSON 数组，每个条目指定一个需要隔离的分配点：
+
+```json
+[
+  {
+    "file": "src/example.c",
+    "line": 10,
+    "kind": "heap",
+    "name": "target_heap",
+    "action": "heap-replace",
+    "mode": "underflow"
+  },
+  {
+    "file": "src/example.c",
+    "line": 15,
+    "kind": "stack",
+    "name": "target_stack",
+    "action": "stack-promote",
+    "bytes": 4096,
+    "mode": "underflow"
+  }
+]
+```
+
+字段说明：
+
+| 字段 | 含义 |
+|------|------|
+| `file` | 源文件路径（Pass 用后缀匹配，写相对路径即可） |
+| `line` | 目标分配语句所在行号 |
+| `kind` | `heap`（堆 malloc）或 `stack`（栈 alloca） |
+| `name` | 目标名称，仅用于日志标识 |
+| `action` | `heap-replace`（堆替换）或 `stack-promote`（栈提升到堆） |
+| `bytes` | 仅 `stack` 需要，栈数组字节数（用于辅助匹配） |
+| `mode` | `underflow`（对象置于页首，向右越界撞保护页）或 `overflow`（对象置于页尾，向左越界撞保护页） |
+
+### 第 3 步：编译并链接
+
+**关键点**：源码必须用 `-g` 编译（Pass 依赖调试信息定位文件:行号），且需要 `-Xclang -disable-O0-optnone`（否则 `-O0` 下 Pass 不运行）。
+
+```sh
+QS_TARGET_CONFIG=<你的配置文件.json> \
+clang -g -O0 \
+  -fpass-plugin=<QuickSafePass.so 路径> \
+  -Xclang -disable-O0-optnone \
+  <你的源文件.c> -o <输出程序> \
+  <libqs_runtime.a 路径> -lstdc++ -lpthread
+```
+
+说明：
+- `-fpass-plugin=` 让 `clang` 在编译期 `dlopen` 加载 Pass 插件
+- `QS_TARGET_CONFIG` 环境变量告诉 Pass 去哪里读目标配置
+- `libqs_runtime.a` 必须放在链接命令中，提供被重写后的符号实现
+- `-lstdc++ -lpthread` 是 Runtime 库的依赖（Runtime 用 C++ 实现，内部用 pthread）
+
+### 第 4 步：运行加固后的程序
+
+加固后的程序行为与原程序一致，但当攻击者对目标对象进行越界读写或释放后使用时，会触发 `SIGSEGV`（退出码 111），而不是被成功利用。
+
+## 测试
+
+项目自带一个独立的测试程序，验证 Pass 和 Runtime 协同工作：
+
+```sh
+cd tests
+make all
+make run
+```
+
+测试使用 `test.c`（单一 C 文件，第 6 行 heap malloc、第 9 行 stack 数组），编译时注入 Pass 并链接 Runtime，运行后校验 Pass 重写日志和程序退出码。
 
 ## 目录结构
 
-- `demo/quickSafe/`：自包含 C++ demo（子模块，有自己的 Makefile 与源码）。
-- `demo/vulnerability_demo_c/`：自包含 C demo（子模块）。
-- `runtime/`：guard page 隔离分配器与统一 free 包装。
-- `pass/`：LLVM 20 New Pass Manager 插件。
-- `config/`：目标配置 JSON 与加固 profile 注册表。
-- `scripts/`：顶层构建与运行脚本。
-- `tools/quicksafe/`：透明编译器 wrapper（拦截 clang/clang++ 注入 pass）。
-- `tests/`：smoke 与验收脚本。
-- `docs/`：设计、计划与测试报告。
-- `logs/`：生成的 pass 与 runtime 日志（时间戳命名，`make clean` 不删除）。
-
-## 前置依赖
-
-- Clang/LLVM 20
-- `llvm-config`
-- GNU make
-- 支持 `mmap` 与 `mprotect` 的 Linux 环境
-
-## 操作指南
-
-以下命令均在仓库根目录执行。命令均为单一 `make` target 或单个脚本调用，不含重定向与复杂 shell 链。
-
-### 一键构建并验收
-
-```sh
-make verify
 ```
-解释：构建 pass、runtime 自测、baseline demo、hardened demo，运行全部模式并校验关键证据。成功时打印 `VERIFY_OK`。
-
-### 仅构建（不运行）
-
-```sh
-make all
+quickSafe_demo/
+├── Makefile              # make build 产出三个文件
+├── pass/QuickSafePass.cpp  # LLVM Pass 实现
+├── runtime/              # 隔离分配器实现
+│   ├── qs_runtime.cpp
+│   └── qs_runtime.h
+├── tests/                # 独立测试（与 demo 无关）
+│   ├── test.c
+│   └── Makefile
+├── build/                # 构建产物（gitignore）
+└── demo/                 # 独立 demo 项目，自行管理构建
 ```
-解释：构建 pass、runtime smoke、baseline、hardened 四项产物到 `build/`。
 
-### 单独构建加固版 demo
+## 限制
 
-```sh
-make hardened
-```
-解释：调用 `scripts/build_hardened.sh config/targets.json`，经透明编译器 wrapper 加固 quickSafe demo，产物为 `build/hardened_demo`，日志为 `logs/pass-<时间戳>.log`。
-
-### 加固其他项目（以配置 JSON 路径为唯一输入）
-
-```sh
-scripts/build_hardened.sh config/vulnerability_demo_c_heap.json
-```
-解释：以配置 JSON 路径为输入，`config/profiles.sh` 注册表自动查找对应 demo 目录、target、日志名；新增项目只需在注册表加一条条目。
-
-### 运行全部模式
-
-```sh
-make run-all
-```
-解释：运行 baseline 与 hardened 各模式，正常模式期望 exit 0，故障模式期望 exit 111；日志写入 `logs/<bin>-<mode>-<时间戳>.log`。
-
-### 清理生成物（保留日志）
-
-```sh
-make clean
-```
-解释：精细化删除 `build/` 下登记的动态链接库、静态库、目标文件、可执行与中间目录；不删除 `logs/` 下任何日志，历史日志保留供审计。
-
-## 环境变量覆盖
-
-默认工具链为 `clang++` 与 `llvm-config`，可通过环境变量覆盖：
-
-```sh
-CXX=/path/to/clang++ LLVM_CONFIG=/path/to/llvm-config make pass
-```
-解释：用于工具链不在默认 PATH 或需指定版本的场景。
-
-## docker 移植
-
-1. 将本仓库拷贝进容器。
-2. 安装 Clang/LLVM 20、make。
-3. 在仓库根目录执行 `make verify`。
-
-脚本内所有路径均相对仓库根目录（`ROOT` 由 `BASH_SOURCE` 推导），无硬编码绝对路径，可直接在容器内运行。
-
-## 局限性
-
-这是 demo 范围的原型。LLVM pass 处理 `demo/quickSafe/` 中的受控源码形态，不是通用 C/C++ 源码修复工具或全程序内存安全系统。
+- `QuickSafePass.so` 的架构必须与执行编译的 `clang` 进程架构一致（Pass 是被 `clang` 通过 `dlopen` 加载的插件）
+- 源码必须用 `-g` 编译，Pass 依赖 `DebugLoc` 提取文件名和行号来匹配配置
+- 需要使用 LLVM 20 及以上版本的 `clang`（与 Pass 插件 API 版本匹配）
