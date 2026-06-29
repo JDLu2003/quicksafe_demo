@@ -4,9 +4,9 @@
 
 QuickSafe 是一个定向内存对象隔离加固工具。它由两部分组成：
 
-1. **LLVM Pass 插件**（`QuickSafePass.so`）——在编译期扫描源程序的 LLVM IR，按配置文件指定的"文件:行号"找到目标分配点（堆 `malloc` 或栈 `alloca`），将其重写为对隔离分配器的调用。所有 `free` 调用也会被改写为统一的 `qs_free`，由运行时判断走隔离路径还是普通路径。
+1. **LLVM Pass 插件**（`QuickSafePass.so`）——在编译期或 LTO 链接后整模块 IR 阶段扫描源程序的 LLVM IR，按配置文件指定的"文件:行号"找到目标分配点（堆 `malloc` 或栈 `alloca`），将其重写为对隔离分配器的调用。所有 `free` 调用也会被改写为统一的 `qs_free`，由运行时判断走隔离路径还是普通路径。
 
-2. **隔离分配器运行时**（`libqs_runtime.a`）——提供 `qs_isolated_malloc_mode` / `qs_free` / `qs_isolated_free` 的实现。隔离对象被放置在带保护页的内存池中（单页池采用交错布局，多页池采用 buddy 分配），越界访问或释放后使用会触发 `SIGSEGV`，从而将漏洞利用转化为可观测的崩溃。
+2. **隔离分配器运行时**（`libqs_runtime.a`）——提供 `qs_isolated_malloc_mode` / `qs_free` / `qs_isolated_free` 的实现，并为 LTO 栈对象提升导出 `guard_malloc` / `guard_free`。隔离对象被放置在带保护页的内存池中（单页池采用交错布局，多页池采用 buddy 分配），越界访问或释放后使用会触发 `SIGSEGV`，从而将漏洞利用转化为可观测的崩溃。
 
 这两个文件协同工作：Pass 负责在编译期改写 IR，Runtime 负责在运行期提供隔离分配与保护。源程序本身不需要任何修改，也不需要包含任何 QuickSafe 头文件。
 
@@ -102,6 +102,15 @@ make run
 ```
 
 测试使用 `test.c`（单一 C 文件，第 6 行 heap malloc、第 9 行 stack 数组），编译时注入 Pass 并链接 Runtime，运行后校验 Pass 重写日志和程序退出码。
+
+LTO 栈对象提升验证：
+
+```sh
+cd tests
+make run-lto
+```
+
+`run-lto` 会生成带时间戳的 `test_lto_pass_*.log` 和 `test_lto_run_*.log`。当前本地验证路径使用 `clang -flto -emit-llvm` 生成 bitcode、`llvm-link` 合并为链接后整模块 IR、`opt -load-pass-plugin -passes=quick-safe-pass` 运行 Pass，再生成对象并链接 Runtime。
 
 ## 目录结构
 

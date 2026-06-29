@@ -25,7 +25,7 @@ $(BUILD):
 	@echo "[build] 创建输出目录: $(BUILD)"
 	mkdir -p $@
 
-# 构建 LLVM Pass 插件（当前机器架构，编译期被 clang++ 通过 -fpass-plugin= 加载）
+# 构建 LLVM Pass 插件（当前机器架构，编译期或 LTO 链接期加载）
 $(PASS_SO): pass/QuickSafePass.cpp | $(BUILD)
 	@echo "[build] 编译 Pass 插件（源: pass/QuickSafePass.cpp）"
 	$(CXX) -std=c++17 -fPIC -shared $< -o $@ $$($(LLVM_CONFIG) --cxxflags --ldflags --libs core passes support)

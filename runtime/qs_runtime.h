@@ -26,6 +26,10 @@ int qs_in_guard_region(const void *ptr);
 int qs_protect_range(void *addr, size_t size);
 void *qs_isolated_global(size_t size);
 
+/* LTO 栈对象提升 API */
+void *guard_malloc(size_t size, int mode);
+void guard_free(void *ptr);
+
 #ifdef __cplusplus
 }
 #endif

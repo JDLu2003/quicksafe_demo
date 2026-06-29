@@ -10,5 +10,8 @@
 
 # Test build artifacts
 /tests/test_hardened
+/tests/test_hardened_lto
 /tests/test_pass.log
 /tests/test_run.log
+/tests/test_lto_pass_*.log
+/tests/test_lto_run_*.log

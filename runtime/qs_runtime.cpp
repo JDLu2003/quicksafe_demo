@@ -61,7 +61,13 @@ struct Allocation {
   int alloc_trace_size;            // 实际帧数
 };
 
-std::unordered_map<void *, Allocation> *g_allocations = nullptr;
+struct PtrHash {
+  size_t operator()(const void *ptr) const {
+    return reinterpret_cast<uintptr_t>(ptr) >> 4;
+  }
+};
+
+std::unordered_map<void *, Allocation, PtrHash> *g_allocations = nullptr;
 std::vector<size_t> *g_single_free_slots = nullptr;
 std::deque<size_t> *g_multi_quarantine = nullptr;
 size_t g_multi_quarantine_cap = 16;
@@ -154,12 +160,16 @@ size_t round_up_pages(size_t size) {
   return ((size + page - 1) / page) * page;
 }
 
+unsigned long current_thread_id() {
+  return static_cast<unsigned long>(
+      reinterpret_cast<uintptr_t>(pthread_self()));
+}
+
 void runtime_log(const char *event, const char *detail, void *ptr,
                  size_t requested, size_t usable) {
   fprintf(stderr,
           "[runtime][tid=%lu] %s %s ptr=%p requested=%zu usable=%zu\n",
-          static_cast<unsigned long>(pthread_self()), event, detail, ptr,
-          requested, usable);
+          current_thread_id(), event, detail, ptr, requested, usable);
   fflush(stderr);
 }
 
@@ -202,8 +212,7 @@ void segv_handler(int sig, siginfo_t *info, void *) {
   char line[256];
   int len = snprintf(line, sizeof(line),
                      "[runtime][tid=%lu] signal=SIGSEGV addr=%p code=%d\n",
-                     static_cast<unsigned long>(pthread_self()),
-                     info ? info->si_addr : 0, sig);
+                     current_thread_id(), info ? info->si_addr : 0, sig);
   write(STDERR_FILENO, line, len);
 
   // ASan 风格错误报告
@@ -470,7 +479,7 @@ const Allocation *classify_fault(void *fault_addr, const char **error_type) {
 // ===== 内存布局打印：分类输出各段范围 =====
 void print_memory_layout() {
   fprintf(stderr, "[runtime][tid=%lu] ===== 内存布局摘要 =====\n",
-          static_cast<unsigned long>(pthread_self()));
+          current_thread_id());
 
   // 隔离区范围（来自运行时池，已知地址）
   if (g_single_pool) {
@@ -551,7 +560,7 @@ void ensure_runtime_init() {
   pthread_mutex_lock(&g_init_mu);
   if (!g_runtime_initialized) {
     g_mu = new std::mutex();
-    g_allocations = new std::unordered_map<void *, Allocation>();
+    g_allocations = new std::unordered_map<void *, Allocation, PtrHash>();
     g_single_free_slots = new std::vector<size_t>();
     g_multi_quarantine = new std::deque<size_t>();
     g_buddy = new BuddyAllocator();
@@ -777,6 +786,10 @@ extern "C" void *qs_isolated_malloc_mode(size_t size, int mode) {
   return multi_page_alloc(size, mode, false);
 }
 
+extern "C" void *guard_malloc(size_t size, int mode) {
+  return qs_isolated_malloc_mode(size, mode);
+}
+
 extern "C" void *qs_isolated_malloc(size_t size) {
   ensure_runtime_init();
   return qs_isolated_malloc_mode(size, QS_MODE_UNDERFLOW);
@@ -857,6 +870,10 @@ extern "C" void qs_isolated_free(void *ptr) {
 
   runtime_log("free", "isolated-protected", ptr, allocation.requested_size,
               allocation.usable_size);
+}
+
+extern "C" void guard_free(void *ptr) {
+  qs_isolated_free(ptr);
 }
 
 extern "C" void qs_free(void *ptr) {

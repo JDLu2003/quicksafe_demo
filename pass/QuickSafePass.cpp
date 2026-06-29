@@ -193,9 +193,11 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
     FunctionCallee isolated_malloc =
         module.getOrInsertFunction("qs_isolated_malloc_mode", ptr_ty, size_ty,
                                     Type::getInt32Ty(ctx));
-    FunctionCallee isolated_free =
-        module.getOrInsertFunction("qs_isolated_free", Type::getVoidTy(ctx),
-                                   ptr_ty);
+    FunctionCallee guard_malloc =
+        module.getOrInsertFunction("guard_malloc", ptr_ty, size_ty,
+                                    Type::getInt32Ty(ctx));
+    FunctionCallee guard_free =
+        module.getOrInsertFunction("guard_free", Type::getVoidTy(ctx), ptr_ty);
     FunctionCallee qs_free =
         module.getOrInsertFunction("qs_free", Type::getVoidTy(ctx), ptr_ty);
 
@@ -267,7 +269,7 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
       Value *mode_val = ConstantInt::get(Type::getInt32Ty(ctx),
                                           target ? target->mode : 0);
       CallInst *replacement =
-          builder.CreateCall(isolated_malloc, {size, mode_val});
+          builder.CreateCall(guard_malloc, {size, mode_val});
       replacement->setDebugLoc(alloca->getDebugLoc());
       alloca->replaceAllUsesWith(replacement);
 
@@ -279,7 +281,10 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
       }
       for (ReturnInst *ret : returns) {
         IRBuilder<> free_builder(ret);
-        free_builder.CreateCall(isolated_free, {replacement});
+        free_builder.CreateCall(guard_free, {replacement});
+      }
+      if (alloca->use_empty()) {
+        alloca->eraseFromParent();
       }
       if (target) {
         target->matched = true;
@@ -308,6 +313,10 @@ extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
   return {LLVM_PLUGIN_API_VERSION, "QuickSafePass", LLVM_VERSION_STRING,
           [](PassBuilder &pb) {
             pb.registerPipelineStartEPCallback(
+                [](ModulePassManager &mpm, OptimizationLevel) {
+                  mpm.addPass(QuickSafePass());
+                });
+            pb.registerFullLinkTimeOptimizationLastEPCallback(
                 [](ModulePassManager &mpm, OptimizationLevel) {
                   mpm.addPass(QuickSafePass());
                 });
