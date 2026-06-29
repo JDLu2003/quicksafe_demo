@@ -8,6 +8,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Type.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Passes/PassPlugin.h"
 #include "llvm/Support/raw_ostream.h"
@@ -142,6 +143,17 @@ bool is_malloc_call(CallBase &call) {
   return callee && callee->getName() == "malloc";
 }
 
+Function *direct_callee(CallBase &call) {
+  if (Function *callee = call.getCalledFunction()) {
+    return callee;
+  }
+  Value *called = call.getCalledOperand();
+  if (!called) {
+    return nullptr;
+  }
+  return dyn_cast<Function>(called->stripPointerCasts());
+}
+
 bool is_free_call(CallBase &call) {
   Function *callee = call.getCalledFunction();
   return callee && callee->getName() == "free";
@@ -183,6 +195,80 @@ Target *find_stack_target(std::vector<Target> &targets, AllocaInst &alloca,
   return nullptr;
 }
 
+std::string location_string(const DebugLoc &loc) {
+  if (!loc) {
+    return "<no debug loc>:0";
+  }
+  return debug_file(loc) + ":" + std::to_string(loc.getLine());
+}
+
+std::string sanitized_suffix(StringRef name) {
+  std::string result;
+  for (char c : name) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_' || c == '.') {
+      result.push_back(c);
+    } else {
+      result.push_back('_');
+    }
+  }
+  return result.empty() ? "target" : result;
+}
+
+Function *clone_function_for_target(Module &module, Function &callee,
+                                    const Target &target) {
+  std::string base_name = (callee.getName() + ".qs_guarded." +
+                           sanitized_suffix(target.name) + "." +
+                           std::to_string(target.line))
+                              .str();
+  Function *clone =
+      Function::Create(callee.getFunctionType(), GlobalValue::InternalLinkage,
+                       base_name, &module);
+  clone->copyAttributesFrom(&callee);
+  clone->setLinkage(GlobalValue::InternalLinkage);
+  clone->setComdat(nullptr);
+
+  ValueToValueMapTy value_map;
+  auto dest_arg = clone->arg_begin();
+  for (const Argument &src_arg : callee.args()) {
+    dest_arg->setName(src_arg.getName());
+    value_map[&src_arg] = &*dest_arg++;
+  }
+
+  SmallVector<ReturnInst *, 8> returns;
+  CloneFunctionInto(clone, &callee, value_map,
+                    CloneFunctionChangeType::LocalChangesOnly, returns);
+  return clone;
+}
+
+unsigned rewrite_mallocs_in_clone(Function &clone, FunctionCallee guard_malloc,
+                                  Type *size_ty, LLVMContext &ctx,
+                                  int mode) {
+  std::vector<CallBase *> malloc_calls;
+  for (Instruction &instruction : instructions(clone)) {
+    if (auto *call = dyn_cast<CallBase>(&instruction)) {
+      if (is_malloc_call(*call)) {
+        malloc_calls.push_back(call);
+      }
+    }
+  }
+
+  for (CallBase *call : malloc_calls) {
+    IRBuilder<> builder(call);
+    Value *size = call->getArgOperand(0);
+    if (size->getType() != size_ty) {
+      size = builder.CreateZExtOrTrunc(size, size_ty);
+    }
+    Value *mode_val = ConstantInt::get(Type::getInt32Ty(ctx), mode);
+    CallInst *replacement = builder.CreateCall(guard_malloc, {size, mode_val});
+    replacement->setDebugLoc(call->getDebugLoc());
+    call->replaceAllUsesWith(replacement);
+    call->eraseFromParent();
+  }
+
+  return static_cast<unsigned>(malloc_calls.size());
+}
+
 struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
   PreservedAnalyses run(Module &module, ModuleAnalysisManager &) {
     bool changed = false;
@@ -203,14 +289,18 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
 
     const DataLayout &dl = module.getDataLayout();
     std::vector<CallBase *> heap_calls;
+    std::vector<CallBase *> heap_wrapper_calls;
     std::vector<CallBase *> free_calls;
     std::vector<AllocaInst *> stack_allocas;
     for (Function &function : module) {
       for (Instruction &instruction : instructions(function)) {
         if (auto *call = dyn_cast<CallBase>(&instruction)) {
-          if (is_malloc_call(*call) &&
-              find_target(targets, call->getDebugLoc(), "heap")) {
-            heap_calls.push_back(call);
+          if (find_target(targets, call->getDebugLoc(), "heap")) {
+            if (is_malloc_call(*call)) {
+              heap_calls.push_back(call);
+            } else {
+              heap_wrapper_calls.push_back(call);
+            }
           }
           if (is_free_call(*call)) {
             free_calls.push_back(call);
@@ -244,6 +334,53 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
         log_event("rewrite heap name=" + target->name + " at " +
                   target->file + ":" + std::to_string(target->line));
       }
+      changed = true;
+    }
+
+    for (CallBase *call : heap_wrapper_calls) {
+      Target *target = find_target(targets, call->getDebugLoc(), "heap");
+      if (!target) {
+        continue;
+      }
+
+      Function *callee = direct_callee(*call);
+      if (!callee) {
+        log_event("clone skip name=" + target->name +
+                  " reason=indirect-call at " + location_string(call->getDebugLoc()));
+        continue;
+      }
+      if (callee->isDeclaration() || callee->empty()) {
+        log_event("clone skip name=" + target->name + " callee=" +
+                  callee->getName().str() + " reason=no-body at " +
+                  location_string(call->getDebugLoc()));
+        continue;
+      }
+      if (callee->isIntrinsic()) {
+        log_event("clone skip name=" + target->name + " callee=" +
+                  callee->getName().str() + " reason=intrinsic at " +
+                  location_string(call->getDebugLoc()));
+        continue;
+      }
+
+      Function *clone = clone_function_for_target(module, *callee, *target);
+      unsigned rewrites = rewrite_mallocs_in_clone(
+          *clone, guard_malloc, size_ty, ctx, target->mode);
+      if (rewrites == 0) {
+        clone->eraseFromParent();
+        log_event("clone skip name=" + target->name + " callee=" +
+                  callee->getName().str() + " reason=no-malloc-in-callee at " +
+                  location_string(call->getDebugLoc()));
+        continue;
+      }
+
+      call->setCalledFunction(clone);
+      target->matched = true;
+      log_event("clone heap-wrapper name=" + target->name + " at " +
+                target->file + ":" + std::to_string(target->line) +
+                " callsite=" + location_string(call->getDebugLoc()) +
+                " callee=" + callee->getName().str() +
+                " clone=" + clone->getName().str() +
+                " malloc-rewrites=" + std::to_string(rewrites));
       changed = true;
     }
 

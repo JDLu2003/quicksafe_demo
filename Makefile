@@ -28,7 +28,7 @@ $(BUILD):
 # 构建 LLVM Pass 插件（当前机器架构，编译期或 LTO 链接期加载）
 $(PASS_SO): pass/QuickSafePass.cpp | $(BUILD)
 	@echo "[build] 编译 Pass 插件（源: pass/QuickSafePass.cpp）"
-	$(CXX) -std=c++17 -fPIC -shared $< -o $@ $$($(LLVM_CONFIG) --cxxflags --ldflags --libs core passes support)
+	$(CXX) -std=c++17 -fPIC -shared $< -o $@ $$($(LLVM_CONFIG) --cxxflags --ldflags)
 	@echo "[build] Pass 插件构建完成: $@"
 
 # 构建隔离分配器静态库（当前机器架构，链接进目标程序提供 qs_isolated_malloc_mode/qs_free 等符号）
