@@ -1,4 +1,5 @@
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/IR/DebugLoc.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Function.h"
@@ -12,14 +13,20 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Passes/PassPlugin.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/Path.h"
 
 #include <cstdlib>
 #include <fstream>
 #include <regex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using namespace llvm;
+
+#ifndef QUICKSAFE_PLUGIN_NAME
+#define QUICKSAFE_PLUGIN_NAME "QuickSafePass"
+#endif
 
 namespace {
 
@@ -29,9 +36,36 @@ struct Target {
   std::string kind;
   std::string name;
   std::string action;
+  std::string allocator;
   uint64_t bytes = 0;
   int mode = 0; // 0=underflow（页首）, 1=overflow（页尾）
   bool matched = false;
+};
+
+enum class HeapBackend {
+  QuickSafeRuntime,
+  GlibcIsolate,
+};
+
+struct TargetIndex {
+  std::unordered_map<unsigned, std::vector<Target *>> heap_by_line;
+  std::unordered_map<unsigned, std::vector<Target *>> stack_by_line;
+  std::vector<Target *> stack_by_size;
+};
+
+struct MatchedCall {
+  CallBase *call = nullptr;
+  Target *target = nullptr;
+};
+
+struct MatchedAlloca {
+  AllocaInst *alloca = nullptr;
+  Target *target = nullptr;
+};
+
+struct ClonedFunction {
+  Function *function = nullptr;
+  std::vector<CallBase *> malloc_calls;
 };
 
 std::string config_path() {
@@ -44,10 +78,58 @@ std::string log_path() {
   return env ? env : "logs/pass.log";
 }
 
+std::string glibc_build_path() {
+  const char *env = std::getenv("QS_GLIBC_BUILD");
+  return env ? env : "";
+}
+
 void log_event(const std::string &message) {
   std::ofstream out(log_path(), std::ios::app);
   out << "[pass] " << message << "\n";
   errs() << "[pass] " << message << "\n";
+}
+
+bool file_exists(const std::string &path) {
+  std::ifstream in(path);
+  return in.good();
+}
+
+void require_glibc_build() {
+  std::string build = glibc_build_path();
+  if (build.empty()) {
+    report_fatal_error(
+        "QuickSafe glibc-isolate backend requires QS_GLIBC_BUILD");
+  }
+  if (!file_exists(build + "/libc.so")) {
+    std::string message =
+        "QuickSafe glibc-isolate backend missing libc.so in " + build;
+    report_fatal_error(StringRef(message));
+  }
+  if (!file_exists(build + "/elf/ld-linux-aarch64.so.1") &&
+      !file_exists(build + "/elf/ld.so")) {
+    std::string message =
+        "QuickSafe glibc-isolate backend missing elf/ld-linux-aarch64.so.1 in " +
+        build;
+    report_fatal_error(StringRef(message));
+  }
+  log_event("glibc build checked path=" + build);
+}
+
+HeapBackend heap_backend(const Target &target) {
+  if (target.allocator == "glibc-isolate") {
+    return HeapBackend::GlibcIsolate;
+  }
+  return HeapBackend::QuickSafeRuntime;
+}
+
+std::string heap_backend_name(HeapBackend backend) {
+  switch (backend) {
+  case HeapBackend::GlibcIsolate:
+    return "glibc-isolate";
+  case HeapBackend::QuickSafeRuntime:
+    return "quicksafe-runtime";
+  }
+  return "unknown";
 }
 
 std::vector<Target> load_targets() {
@@ -61,6 +143,7 @@ std::vector<Target> load_targets() {
   std::regex kind_re("\"kind\"\\s*:\\s*\"([^\"]+)\"");
   std::regex name_re("\"name\"\\s*:\\s*\"([^\"]+)\"");
   std::regex action_re("\"action\"\\s*:\\s*\"([^\"]+)\"");
+  std::regex allocator_re("\"(?:allocator|backend)\"\\s*:\\s*\"([^\"]+)\"");
   std::regex bytes_re("\"bytes\"\\s*:\\s*([0-9]+)");
   std::regex mode_re("\"mode\"\\s*:\\s*\"([^\"]+)\"");
 
@@ -84,6 +167,9 @@ std::vector<Target> load_targets() {
     if (std::regex_search(obj, match, action_re)) {
       target.action = match[1];
     }
+    if (std::regex_search(obj, match, allocator_re)) {
+      target.allocator = match[1];
+    }
     if (std::regex_search(obj, match, bytes_re)) {
       target.bytes = static_cast<uint64_t>(std::stoull(match[1]));
     }
@@ -104,6 +190,23 @@ std::vector<Target> load_targets() {
   return targets;
 }
 
+TargetIndex build_target_index(std::vector<Target> &targets) {
+  TargetIndex index;
+  for (Target &target : targets) {
+    if (target.kind == "heap") {
+      index.heap_by_line[target.line].push_back(&target);
+    } else if (target.kind == "stack") {
+      if (target.line != 0) {
+        index.stack_by_line[target.line].push_back(&target);
+      }
+      if (target.bytes != 0) {
+        index.stack_by_size.push_back(&target);
+      }
+    }
+  }
+  return index;
+}
+
 std::string debug_file(const DebugLoc &loc) {
   if (!loc) {
     return "";
@@ -118,21 +221,52 @@ std::string debug_file(const DebugLoc &loc) {
 }
 
 bool file_matches(StringRef actual, StringRef expected) {
-  return actual.ends_with(expected) || actual == expected ||
-         actual.ends_with("/" + expected.str());
+  if (actual == expected || actual.ends_with(expected)) {
+    return true;
+  }
+  return false;
 }
 
-Target *find_target(std::vector<Target> &targets, const DebugLoc &loc,
-                    StringRef kind) {
+bool debug_loc_matches_file(const DebugLoc &loc, StringRef expected) {
+  if (!loc) {
+    return false;
+  }
+  auto *scope = cast<DIScope>(loc.getScope());
+  StringRef file = scope->getFilename();
+  if (file_matches(file, expected)) {
+    return true;
+  }
+  StringRef dir = scope->getDirectory();
+  if (!dir.empty() && file.find('/') == StringRef::npos) {
+    SmallString<256> full_path(dir);
+    sys::path::append(full_path, file);
+    return file_matches(full_path, expected);
+  }
+  return false;
+}
+
+Target *find_target_in_index(TargetIndex &index, const DebugLoc &loc,
+                             StringRef kind) {
   if (!loc) {
     return nullptr;
   }
-  std::string file = debug_file(loc);
-  unsigned line = loc.getLine();
-  for (Target &target : targets) {
-    if (target.kind == kind && target.line == line &&
-        file_matches(file, target.file)) {
-      return &target;
+
+  std::unordered_map<unsigned, std::vector<Target *>> *by_line = nullptr;
+  if (kind == "heap") {
+    by_line = &index.heap_by_line;
+  } else if (kind == "stack") {
+    by_line = &index.stack_by_line;
+  } else {
+    return nullptr;
+  }
+
+  auto targets = by_line->find(loc.getLine());
+  if (targets == by_line->end()) {
+    return nullptr;
+  }
+  for (Target *target : targets->second) {
+    if (debug_loc_matches_file(loc, target->file)) {
+      return target;
     }
   }
   return nullptr;
@@ -159,6 +293,11 @@ bool is_free_call(CallBase &call) {
   return callee && callee->getName() == "free";
 }
 
+bool is_realloc_call(CallBase &call) {
+  Function *callee = call.getCalledFunction();
+  return callee && callee->getName() == "realloc";
+}
+
 uint64_t alloca_size_bytes(const DataLayout &dl, AllocaInst &alloca) {
   Type *allocated = alloca.getAllocatedType();
   uint64_t element_size = dl.getTypeAllocSize(allocated);
@@ -180,16 +319,15 @@ std::string function_file(Function &function) {
   return "";
 }
 
-Target *find_stack_target(std::vector<Target> &targets, AllocaInst &alloca,
+Target *find_stack_target(TargetIndex &index, AllocaInst &alloca,
                           uint64_t bytes) {
-  if (Target *target = find_target(targets, alloca.getDebugLoc(), "stack")) {
+  if (Target *target = find_target_in_index(index, alloca.getDebugLoc(), "stack")) {
     return target;
   }
   std::string file = function_file(*alloca.getFunction());
-  for (Target &target : targets) {
-    if (target.kind == "stack" && target.bytes == bytes &&
-        file_matches(file, target.file)) {
-      return &target;
+  for (Target *target : index.stack_by_size) {
+    if (target->bytes == bytes && file_matches(file, target->file)) {
+      return target;
     }
   }
   return nullptr;
@@ -215,8 +353,8 @@ std::string sanitized_suffix(StringRef name) {
   return result.empty() ? "target" : result;
 }
 
-Function *clone_function_for_target(Module &module, Function &callee,
-                                    const Target &target) {
+ClonedFunction clone_function_for_target(Module &module, Function &callee,
+                                         const Target &target) {
   std::string base_name = (callee.getName() + ".qs_guarded." +
                            sanitized_suffix(target.name) + "." +
                            std::to_string(target.line))
@@ -238,29 +376,54 @@ Function *clone_function_for_target(Module &module, Function &callee,
   SmallVector<ReturnInst *, 8> returns;
   CloneFunctionInto(clone, &callee, value_map,
                     CloneFunctionChangeType::LocalChangesOnly, returns);
-  return clone;
-}
 
-unsigned rewrite_mallocs_in_clone(Function &clone, FunctionCallee guard_malloc,
-                                  Type *size_ty, LLVMContext &ctx,
-                                  int mode) {
-  std::vector<CallBase *> malloc_calls;
-  for (Instruction &instruction : instructions(clone)) {
-    if (auto *call = dyn_cast<CallBase>(&instruction)) {
-      if (is_malloc_call(*call)) {
-        malloc_calls.push_back(call);
-      }
+  ClonedFunction result;
+  result.function = clone;
+  for (Instruction &instruction : instructions(callee)) {
+    auto *call = dyn_cast<CallBase>(&instruction);
+    if (!call || !is_malloc_call(*call)) {
+      continue;
+    }
+    auto mapped = value_map.find(call);
+    if (mapped == value_map.end()) {
+      continue;
+    }
+    if (auto *mapped_call = dyn_cast<CallBase>(mapped->second)) {
+      result.malloc_calls.push_back(mapped_call);
     }
   }
+  return result;
+}
 
+CallInst *create_heap_replacement(IRBuilder<> &builder,
+                                  FunctionCallee quicksafe_malloc,
+                                  FunctionCallee glibc_isolate_malloc,
+                                  Type *size_ty, LLVMContext &ctx,
+                                  Value *raw_size, HeapBackend backend,
+                                  int mode) {
+  Value *size = raw_size;
+  if (size->getType() != size_ty) {
+    size = builder.CreateZExtOrTrunc(size, size_ty);
+  }
+  if (backend == HeapBackend::GlibcIsolate) {
+    return builder.CreateCall(glibc_isolate_malloc, {size});
+  }
+
+  Value *mode_val = ConstantInt::get(Type::getInt32Ty(ctx), mode);
+  return builder.CreateCall(quicksafe_malloc, {size, mode_val});
+}
+
+unsigned rewrite_mallocs_in_clone(ArrayRef<CallBase *> malloc_calls,
+                                  FunctionCallee guard_malloc,
+                                  FunctionCallee glibc_isolate_malloc,
+                                  Type *size_ty, LLVMContext &ctx,
+                                  HeapBackend backend, int mode) {
   for (CallBase *call : malloc_calls) {
     IRBuilder<> builder(call);
-    Value *size = call->getArgOperand(0);
-    if (size->getType() != size_ty) {
-      size = builder.CreateZExtOrTrunc(size, size_ty);
-    }
-    Value *mode_val = ConstantInt::get(Type::getInt32Ty(ctx), mode);
-    CallInst *replacement = builder.CreateCall(guard_malloc, {size, mode_val});
+    CallInst *replacement =
+        create_heap_replacement(builder, guard_malloc, glibc_isolate_malloc,
+                                size_ty, ctx, call->getArgOperand(0), backend,
+                                mode);
     replacement->setDebugLoc(call->getDebugLoc());
     call->replaceAllUsesWith(replacement);
     call->eraseFromParent();
@@ -273,6 +436,7 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
   PreservedAnalyses run(Module &module, ModuleAnalysisManager &) {
     bool changed = false;
     std::vector<Target> targets = load_targets();
+    TargetIndex target_index = build_target_index(targets);
     LLVMContext &ctx = module.getContext();
     Type *size_ty = Type::getInt64Ty(ctx);
     PointerType *ptr_ty = PointerType::getUnqual(ctx);
@@ -282,66 +446,85 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
     FunctionCallee guard_malloc =
         module.getOrInsertFunction("guard_malloc", ptr_ty, size_ty,
                                     Type::getInt32Ty(ctx));
+    FunctionCallee glibc_isolate_malloc =
+        module.getOrInsertFunction("isolate_malloc", ptr_ty, size_ty);
     FunctionCallee guard_free =
         module.getOrInsertFunction("guard_free", Type::getVoidTy(ctx), ptr_ty);
     FunctionCallee qs_free =
         module.getOrInsertFunction("qs_free", Type::getVoidTy(ctx), ptr_ty);
+    FunctionCallee qs_realloc =
+        module.getOrInsertFunction("qs_realloc", ptr_ty, ptr_ty, size_ty);
+    bool uses_glibc_isolate = false;
+    bool uses_quicksafe_heap = false;
+    for (const Target &target : targets) {
+      if (target.kind != "heap") {
+        continue;
+      }
+      if (heap_backend(target) == HeapBackend::GlibcIsolate) {
+        uses_glibc_isolate = true;
+      } else {
+        uses_quicksafe_heap = true;
+      }
+    }
+    if (uses_glibc_isolate) {
+      require_glibc_build();
+    }
 
     const DataLayout &dl = module.getDataLayout();
-    std::vector<CallBase *> heap_calls;
-    std::vector<CallBase *> heap_wrapper_calls;
+    std::vector<MatchedCall> heap_calls;
+    std::vector<MatchedCall> heap_wrapper_calls;
     std::vector<CallBase *> free_calls;
-    std::vector<AllocaInst *> stack_allocas;
+    std::vector<CallBase *> realloc_calls;
+    std::vector<MatchedAlloca> stack_allocas;
+    std::unordered_map<Function *, std::vector<ReturnInst *>> returns_by_function;
     for (Function &function : module) {
       for (Instruction &instruction : instructions(function)) {
         if (auto *call = dyn_cast<CallBase>(&instruction)) {
-          if (find_target(targets, call->getDebugLoc(), "heap")) {
+          if (Target *target =
+                  find_target_in_index(target_index, call->getDebugLoc(), "heap")) {
             if (is_malloc_call(*call)) {
-              heap_calls.push_back(call);
+              heap_calls.push_back({call, target});
             } else {
-              heap_wrapper_calls.push_back(call);
+              heap_wrapper_calls.push_back({call, target});
             }
           }
           if (is_free_call(*call)) {
             free_calls.push_back(call);
           }
+          if (is_realloc_call(*call)) {
+            realloc_calls.push_back(call);
+          }
         }
         if (auto *alloca = dyn_cast<AllocaInst>(&instruction)) {
           uint64_t bytes = alloca_size_bytes(dl, *alloca);
-          if (find_stack_target(targets, *alloca, bytes)) {
-            stack_allocas.push_back(alloca);
+          if (Target *target = find_stack_target(target_index, *alloca, bytes)) {
+            stack_allocas.push_back({alloca, target});
           }
         }
       }
     }
 
-    for (CallBase *call : heap_calls) {
-      Target *target = find_target(targets, call->getDebugLoc(), "heap");
+    for (MatchedCall &match : heap_calls) {
+      CallBase *call = match.call;
+      Target *target = match.target;
       IRBuilder<> builder(call);
-      Value *size = call->getArgOperand(0);
-      if (size->getType() != size_ty) {
-        size = builder.CreateZExtOrTrunc(size, size_ty);
-      }
-      Value *mode_val = ConstantInt::get(Type::getInt32Ty(ctx),
-                                          target ? target->mode : 0);
-      CallInst *replacement =
-          builder.CreateCall(isolated_malloc, {size, mode_val});
+      HeapBackend backend = heap_backend(*target);
+      CallInst *replacement = create_heap_replacement(
+          builder, isolated_malloc, glibc_isolate_malloc, size_ty, ctx,
+          call->getArgOperand(0), backend, target->mode);
       replacement->setDebugLoc(call->getDebugLoc());
       call->replaceAllUsesWith(replacement);
       call->eraseFromParent();
-      if (target) {
-        target->matched = true;
-        log_event("rewrite heap name=" + target->name + " at " +
-                  target->file + ":" + std::to_string(target->line));
-      }
+      target->matched = true;
+      log_event("rewrite heap name=" + target->name + " at " +
+                target->file + ":" + std::to_string(target->line) +
+                " allocator=" + heap_backend_name(backend));
       changed = true;
     }
 
-    for (CallBase *call : heap_wrapper_calls) {
-      Target *target = find_target(targets, call->getDebugLoc(), "heap");
-      if (!target) {
-        continue;
-      }
+    for (MatchedCall &match : heap_wrapper_calls) {
+      CallBase *call = match.call;
+      Target *target = match.target;
 
       Function *callee = direct_callee(*call);
       if (!callee) {
@@ -362,73 +545,102 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
         continue;
       }
 
-      Function *clone = clone_function_for_target(module, *callee, *target);
+      ClonedFunction clone = clone_function_for_target(module, *callee, *target);
+      HeapBackend backend = heap_backend(*target);
       unsigned rewrites = rewrite_mallocs_in_clone(
-          *clone, guard_malloc, size_ty, ctx, target->mode);
+          clone.malloc_calls, guard_malloc, glibc_isolate_malloc, size_ty, ctx,
+          backend, target->mode);
       if (rewrites == 0) {
-        clone->eraseFromParent();
+        clone.function->eraseFromParent();
         log_event("clone skip name=" + target->name + " callee=" +
                   callee->getName().str() + " reason=no-malloc-in-callee at " +
                   location_string(call->getDebugLoc()));
         continue;
       }
 
-      call->setCalledFunction(clone);
+      call->setCalledFunction(clone.function);
       target->matched = true;
       log_event("clone heap-wrapper name=" + target->name + " at " +
                 target->file + ":" + std::to_string(target->line) +
                 " callsite=" + location_string(call->getDebugLoc()) +
                 " callee=" + callee->getName().str() +
-                " clone=" + clone->getName().str() +
+                " clone=" + clone.function->getName().str() +
+                " allocator=" + heap_backend_name(backend) +
                 " malloc-rewrites=" + std::to_string(rewrites));
       changed = true;
     }
 
-    for (CallBase *call : free_calls) {
-      IRBuilder<> builder(call);
-      Value *ptr = call->getArgOperand(0);
-      CallInst *replacement = builder.CreateCall(qs_free, {ptr});
-      replacement->setDebugLoc(call->getDebugLoc());
-      call->replaceAllUsesWith(replacement);
-      call->eraseFromParent();
-      log_event("rewrite free at " + debug_file(replacement->getDebugLoc()) +
-                ":" + std::to_string(replacement->getDebugLoc()
-                                          ? replacement->getDebugLoc().getLine()
-                                          : 0));
-      changed = true;
+    if (uses_quicksafe_heap) {
+      for (CallBase *call : realloc_calls) {
+        IRBuilder<> builder(call);
+        Value *ptr = call->getArgOperand(0);
+        Value *size = call->getArgOperand(1);
+        if (size->getType() != size_ty) {
+          size = builder.CreateIntCast(size, size_ty, false);
+        }
+        CallInst *replacement = builder.CreateCall(qs_realloc, {ptr, size});
+        replacement->setDebugLoc(call->getDebugLoc());
+        call->replaceAllUsesWith(replacement);
+        call->eraseFromParent();
+        log_event("rewrite realloc at " +
+                  debug_file(replacement->getDebugLoc()) + ":" +
+                  std::to_string(replacement->getDebugLoc()
+                                     ? replacement->getDebugLoc().getLine()
+                                     : 0));
+        changed = true;
+      }
+
+      for (CallBase *call : free_calls) {
+        IRBuilder<> builder(call);
+        Value *ptr = call->getArgOperand(0);
+        CallInst *replacement = builder.CreateCall(qs_free, {ptr});
+        replacement->setDebugLoc(call->getDebugLoc());
+        call->replaceAllUsesWith(replacement);
+        call->eraseFromParent();
+        log_event("rewrite free at " + debug_file(replacement->getDebugLoc()) +
+                  ":" +
+                  std::to_string(replacement->getDebugLoc()
+                                     ? replacement->getDebugLoc().getLine()
+                                     : 0));
+        changed = true;
+      }
     }
 
-    for (AllocaInst *alloca : stack_allocas) {
+    for (MatchedAlloca &match : stack_allocas) {
+      AllocaInst *alloca = match.alloca;
       uint64_t bytes = alloca_size_bytes(dl, *alloca);
-      Target *target = find_stack_target(targets, *alloca, bytes);
+      Target *target = match.target;
       IRBuilder<> builder(alloca);
       Value *size = ConstantInt::get(size_ty, bytes);
       Value *mode_val = ConstantInt::get(Type::getInt32Ty(ctx),
-                                          target ? target->mode : 0);
+                                          target->mode);
       CallInst *replacement =
           builder.CreateCall(guard_malloc, {size, mode_val});
       replacement->setDebugLoc(alloca->getDebugLoc());
       alloca->replaceAllUsesWith(replacement);
 
-      std::vector<ReturnInst *> returns;
-      for (BasicBlock &bb : *alloca->getFunction()) {
-        if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator())) {
-          returns.push_back(ret);
+      Function *function = alloca->getFunction();
+      auto returns_it = returns_by_function.find(function);
+      if (returns_it == returns_by_function.end()) {
+        std::vector<ReturnInst *> returns;
+        for (BasicBlock &bb : *function) {
+          if (auto *ret = dyn_cast<ReturnInst>(bb.getTerminator())) {
+            returns.push_back(ret);
+          }
         }
+        returns_it = returns_by_function.emplace(function, std::move(returns)).first;
       }
-      for (ReturnInst *ret : returns) {
+      for (ReturnInst *ret : returns_it->second) {
         IRBuilder<> free_builder(ret);
         free_builder.CreateCall(guard_free, {replacement});
       }
       if (alloca->use_empty()) {
         alloca->eraseFromParent();
       }
-      if (target) {
-        target->matched = true;
-        log_event("rewrite stack name=" + target->name + " bytes=" +
-                  std::to_string(bytes) + " at " + target->file + ":" +
-                  std::to_string(target->line));
-      }
+      target->matched = true;
+      log_event("rewrite stack name=" + target->name + " bytes=" +
+                std::to_string(bytes) + " at " + target->file + ":" +
+                std::to_string(target->line));
       changed = true;
     }
 
@@ -447,7 +659,7 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
 } // namespace
 
 extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
-  return {LLVM_PLUGIN_API_VERSION, "QuickSafePass", LLVM_VERSION_STRING,
+  return {LLVM_PLUGIN_API_VERSION, QUICKSAFE_PLUGIN_NAME, LLVM_VERSION_STRING,
           [](PassBuilder &pb) {
             pb.registerPipelineStartEPCallback(
                 [](ModulePassManager &mpm, OptimizationLevel) {

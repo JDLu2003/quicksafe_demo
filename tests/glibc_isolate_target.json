@@ -1,0 +1,11 @@
+[
+  {
+    "file": "test.c",
+    "line": 6,
+    "kind": "heap",
+    "name": "target_heap_glibc_isolate",
+    "action": "heap-replace",
+    "mode": "overflow",
+    "allocator": "glibc-isolate"
+  }
+]

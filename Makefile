@@ -8,16 +8,18 @@ ARCH := $(shell uname -m)
 
 # 产出文件（build/ 下只放这三个文件）
 PASS_SO := $(BUILD)/QuickSafePass.so
+MTE_PASS_SO := $(BUILD)/QuickSafeMtePass.so
 RUNTIME_LIB := $(BUILD)/libqs_runtime.a
 EXAMPLE_JSON := $(BUILD)/example.json
 
 .PHONY: build clean
 
 # 构建全部产出：Pass 插件 + Runtime 静态库 + 示例配置
-build: $(PASS_SO) $(RUNTIME_LIB) $(EXAMPLE_JSON)
+build: $(PASS_SO) $(MTE_PASS_SO) $(RUNTIME_LIB) $(EXAMPLE_JSON)
 	@echo ""
 	@echo "[build] 全部构建完成（架构: $(ARCH)）"
 	@echo "[build]   Pass 插件:   $(PASS_SO)"
+	@echo "[build]   MTE Pass 插件: $(MTE_PASS_SO)"
 	@echo "[build]   Runtime 库:  $(RUNTIME_LIB)"
 	@echo "[build]   示例配置:    $(EXAMPLE_JSON)"
 
@@ -30,6 +32,11 @@ $(PASS_SO): pass/QuickSafePass.cpp | $(BUILD)
 	@echo "[build] 编译 Pass 插件（源: pass/QuickSafePass.cpp）"
 	$(CXX) -std=c++17 -fPIC -shared $< -o $@ $$($(LLVM_CONFIG) --cxxflags --ldflags)
 	@echo "[build] Pass 插件构建完成: $@"
+
+$(MTE_PASS_SO): pass/QuickSafeMtePass.cpp pass/QuickSafePass.cpp | $(BUILD)
+	@echo "[build] 编译 MTE Pass 插件（源: pass/QuickSafeMtePass.cpp）"
+	$(CXX) -std=c++17 -fPIC -shared $< -o $@ $$($(LLVM_CONFIG) --cxxflags --ldflags)
+	@echo "[build] MTE Pass 插件构建完成: $@"
 
 # 构建隔离分配器静态库（当前机器架构，链接进目标程序提供 qs_isolated_malloc_mode/qs_free 等符号）
 $(RUNTIME_LIB): runtime/qs_runtime.cpp runtime/qs_runtime.h | $(BUILD)

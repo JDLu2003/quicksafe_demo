@@ -15,6 +15,7 @@ extern "C" {
 void *qs_isolated_malloc(size_t size);
 void qs_isolated_free(void *ptr);
 void qs_free(void *ptr);
+void *qs_realloc(void *ptr, size_t size);
 int qs_is_isolated(void *ptr);
 size_t qs_page_size(void);
 void qs_install_segv_handler(void);

@@ -889,3 +889,55 @@ extern "C" void qs_free(void *ptr) {
   runtime_log("free", "ordinary", ptr, 0, 0);
   free(ptr);
 }
+
+extern "C" void *qs_realloc(void *ptr, size_t size) {
+  if (ptr == nullptr) {
+    runtime_log("realloc", "null-ordinary", ptr, size, 0);
+    return realloc(nullptr, size);
+  }
+
+  if (size == 0) {
+    runtime_log("realloc", "size-zero-free", ptr, 0, 0);
+    qs_free(ptr);
+    return nullptr;
+  }
+
+  ensure_runtime_init();
+  if (!qs_in_guard_region(ptr)) {
+    runtime_log("realloc", "ordinary", ptr, size, 0);
+    return realloc(ptr, size);
+  }
+
+  Allocation old{};
+  {
+    std::lock_guard<std::mutex> lock(*g_mu);
+    auto it = g_allocations->find(ptr);
+    if (it == g_allocations->end()) {
+      runtime_log("realloc-error", "guard-region-not-isolated", ptr, size, 0);
+      print_error_report("attempting-to-realloc-non-isolated", ptr, nullptr,
+                         /*is_signal=*/false);
+      return nullptr;
+    }
+    if (it->second.freed) {
+      runtime_log("realloc-error", "use-after-free", ptr,
+                  it->second.requested_size, size);
+      print_error_report("realloc-after-free", ptr, &it->second,
+                         /*is_signal=*/false);
+      return nullptr;
+    }
+    old = it->second;
+  }
+
+  void *replacement = qs_isolated_malloc_mode(size, old.mode);
+  if (!replacement) {
+    runtime_log("realloc-error", "isolated-alloc-failed", ptr, size,
+                old.requested_size);
+    return nullptr;
+  }
+
+  size_t copy_size = std::min(old.requested_size, size);
+  memcpy(replacement, ptr, copy_size);
+  qs_isolated_free(ptr);
+  runtime_log("realloc", "isolated-moved", replacement, size, old.requested_size);
+  return replacement;
+}
