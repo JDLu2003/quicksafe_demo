@@ -5,3 +5,6 @@
 [submodule "demo/vulnerability_demo_c"]
 	path = demo/vulnerability_demo_c
 	url = ../vulnerability_demo_c-subupstream
+[submodule "demo/rce_memory_demo"]
+	path = demo/rce_memory_demo
+	url = ./demo/rce_memory_demo
