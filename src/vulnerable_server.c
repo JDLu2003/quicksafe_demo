@@ -120,41 +120,38 @@ int main(int argc, char **argv) {
   printf("[server] listening on %s:%hu pid=%d\n", host, port, getpid());
   fflush(stdout);
 
-  int client_fd = accept(listen_fd, NULL, NULL);
-  if (client_fd < 0) {
-    perror("accept");
-    close(listen_fd);
-    return 1;
-  }
+  for (;;) {
+    int client_fd = accept(listen_fd, NULL, NULL);
+    if (client_fd < 0) {
+      perror("accept");
+      break;
+    }
 
-  struct Request *req = malloc(sizeof(*req)); /* QS_TARGET_HEAP_ALLOC */
-  if (!req) {
-    fprintf(stderr, "[server] malloc failed\n");
-    close(client_fd);
-    close(listen_fd);
-    return 1;
-  }
-  req->process = handle_request;
+    struct Request *req = malloc(sizeof(*req)); /* QS_TARGET_HEAP_ALLOC */
+    if (!req) {
+      fprintf(stderr, "[server] malloc failed\n");
+      close(client_fd);
+      continue;
+    }
+    req->process = handle_request;
 
-  char payload[MAX_PAYLOAD];
-  ssize_t got = recv(client_fd, payload, sizeof(payload), 0);
-  if (got < 0) {
-    perror("recv");
+    char payload[MAX_PAYLOAD];
+    ssize_t got = recv(client_fd, payload, sizeof(payload), 0);
+    if (got > 0) {
+      if (got >= 6 && memcmp(payload, "STACK:", 6) == 0) {
+        log_message(payload + 6, (size_t)got - 6);
+      } else {
+        memcpy(req->buffer, payload, (size_t)got);
+        req->process(req->buffer);
+      }
+    } else {
+      perror("recv");
+    }
+
     free(req);
     close(client_fd);
-    close(listen_fd);
-    return 1;
   }
 
-  if (got >= 6 && memcmp(payload, "STACK:", 6) == 0) {
-    log_message(payload + 6, (size_t)got - 6);
-  } else {
-    memcpy(req->buffer, payload, (size_t)got);
-    req->process(req->buffer);
-  }
-
-  free(req);
-  close(client_fd);
   close(listen_fd);
   return 0;
 }
