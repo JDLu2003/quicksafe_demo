@@ -36,7 +36,7 @@ struct Target {
   std::string kind;
   std::string name;
   std::string action;
-  std::string allocator;
+  std::string backend;
   uint64_t bytes = 0;
   int mode = 0; // 0=underflow（页首）, 1=overflow（页尾）
   bool matched = false;
@@ -44,7 +44,7 @@ struct Target {
 
 enum class HeapBackend {
   QuickSafeRuntime,
-  GlibcIsolate,
+  MteTagging,
 };
 
 struct TargetIndex {
@@ -66,6 +66,7 @@ struct MatchedAlloca {
 struct ClonedFunction {
   Function *function = nullptr;
   std::vector<CallBase *> malloc_calls;
+  std::vector<CallBase *> posix_memalign_calls;
 };
 
 std::string config_path() {
@@ -79,8 +80,7 @@ std::string log_path() {
 }
 
 std::string glibc_build_path() {
-  const char *env = std::getenv("QS_GLIBC_BUILD");
-  return env ? env : "";
+  return "/home/jdlu.guest/huawei2026/quickSafe_mte/build";
 }
 
 void log_event(const std::string &message) {
@@ -96,19 +96,15 @@ bool file_exists(const std::string &path) {
 
 void require_glibc_build() {
   std::string build = glibc_build_path();
-  if (build.empty()) {
-    report_fatal_error(
-        "QuickSafe glibc-isolate backend requires QS_GLIBC_BUILD");
-  }
   if (!file_exists(build + "/libc.so")) {
     std::string message =
-        "QuickSafe glibc-isolate backend missing libc.so in " + build;
+        "QuickSafe mte-tagging backend missing libc.so in " + build;
     report_fatal_error(StringRef(message));
   }
   if (!file_exists(build + "/elf/ld-linux-aarch64.so.1") &&
       !file_exists(build + "/elf/ld.so")) {
     std::string message =
-        "QuickSafe glibc-isolate backend missing elf/ld-linux-aarch64.so.1 in " +
+        "QuickSafe mte-tagging backend missing dynamic loader in " +
         build;
     report_fatal_error(StringRef(message));
   }
@@ -116,18 +112,22 @@ void require_glibc_build() {
 }
 
 HeapBackend heap_backend(const Target &target) {
-  if (target.allocator == "glibc-isolate") {
-    return HeapBackend::GlibcIsolate;
+  if (target.backend.empty() || target.backend == "guard-page") {
+    return HeapBackend::QuickSafeRuntime;
   }
-  return HeapBackend::QuickSafeRuntime;
+  if (target.backend == "mte-tagging") {
+    return HeapBackend::MteTagging;
+  }
+  std::string message = "QuickSafe unknown backend: " + target.backend;
+  report_fatal_error(StringRef(message));
 }
 
 std::string heap_backend_name(HeapBackend backend) {
   switch (backend) {
-  case HeapBackend::GlibcIsolate:
-    return "glibc-isolate";
+  case HeapBackend::MteTagging:
+    return "mte-tagging";
   case HeapBackend::QuickSafeRuntime:
-    return "quicksafe-runtime";
+    return "guard-page";
   }
   return "unknown";
 }
@@ -143,7 +143,7 @@ std::vector<Target> load_targets() {
   std::regex kind_re("\"kind\"\\s*:\\s*\"([^\"]+)\"");
   std::regex name_re("\"name\"\\s*:\\s*\"([^\"]+)\"");
   std::regex action_re("\"action\"\\s*:\\s*\"([^\"]+)\"");
-  std::regex allocator_re("\"(?:allocator|backend)\"\\s*:\\s*\"([^\"]+)\"");
+  std::regex backend_re("\"backend\"\\s*:\\s*\"([^\"]+)\"");
   std::regex bytes_re("\"bytes\"\\s*:\\s*([0-9]+)");
   std::regex mode_re("\"mode\"\\s*:\\s*\"([^\"]+)\"");
 
@@ -167,8 +167,8 @@ std::vector<Target> load_targets() {
     if (std::regex_search(obj, match, action_re)) {
       target.action = match[1];
     }
-    if (std::regex_search(obj, match, allocator_re)) {
-      target.allocator = match[1];
+    if (std::regex_search(obj, match, backend_re)) {
+      target.backend = match[1];
     }
     if (std::regex_search(obj, match, bytes_re)) {
       target.bytes = static_cast<uint64_t>(std::stoull(match[1]));
@@ -260,13 +260,15 @@ Target *find_target_in_index(TargetIndex &index, const DebugLoc &loc,
     return nullptr;
   }
 
-  auto targets = by_line->find(loc.getLine());
-  if (targets == by_line->end()) {
-    return nullptr;
-  }
-  for (Target *target : targets->second) {
-    if (debug_loc_matches_file(loc, target->file)) {
-      return target;
+  for (DebugLoc current = loc; current; current = current.getInlinedAt()) {
+    auto targets = by_line->find(current.getLine());
+    if (targets == by_line->end()) {
+      continue;
+    }
+    for (Target *target : targets->second) {
+      if (debug_loc_matches_file(current, target->file)) {
+        return target;
+      }
     }
   }
   return nullptr;
@@ -275,6 +277,12 @@ Target *find_target_in_index(TargetIndex &index, const DebugLoc &loc,
 bool is_malloc_call(CallBase &call) {
   Function *callee = call.getCalledFunction();
   return callee && callee->getName() == "malloc";
+}
+
+bool is_posix_memalign_call(CallBase &call) {
+  Function *callee = call.getCalledFunction();
+  return callee && callee->getName() == "posix_memalign" &&
+         call.arg_size() >= 3;
 }
 
 Function *direct_callee(CallBase &call) {
@@ -381,7 +389,7 @@ ClonedFunction clone_function_for_target(Module &module, Function &callee,
   result.function = clone;
   for (Instruction &instruction : instructions(callee)) {
     auto *call = dyn_cast<CallBase>(&instruction);
-    if (!call || !is_malloc_call(*call)) {
+    if (!call || (!is_malloc_call(*call) && !is_posix_memalign_call(*call))) {
       continue;
     }
     auto mapped = value_map.find(call);
@@ -389,7 +397,11 @@ ClonedFunction clone_function_for_target(Module &module, Function &callee,
       continue;
     }
     if (auto *mapped_call = dyn_cast<CallBase>(mapped->second)) {
-      result.malloc_calls.push_back(mapped_call);
+      if (is_malloc_call(*call)) {
+        result.malloc_calls.push_back(mapped_call);
+      } else {
+        result.posix_memalign_calls.push_back(mapped_call);
+      }
     }
   }
   return result;
@@ -397,7 +409,7 @@ ClonedFunction clone_function_for_target(Module &module, Function &callee,
 
 CallInst *create_heap_replacement(IRBuilder<> &builder,
                                   FunctionCallee quicksafe_malloc,
-                                  FunctionCallee glibc_isolate_malloc,
+                                  FunctionCallee mte_malloc,
                                   Type *size_ty, LLVMContext &ctx,
                                   Value *raw_size, HeapBackend backend,
                                   int mode) {
@@ -405,8 +417,8 @@ CallInst *create_heap_replacement(IRBuilder<> &builder,
   if (size->getType() != size_ty) {
     size = builder.CreateZExtOrTrunc(size, size_ty);
   }
-  if (backend == HeapBackend::GlibcIsolate) {
-    return builder.CreateCall(glibc_isolate_malloc, {size});
+  if (backend == HeapBackend::MteTagging) {
+    return builder.CreateCall(mte_malloc, {size});
   }
 
   Value *mode_val = ConstantInt::get(Type::getInt32Ty(ctx), mode);
@@ -415,13 +427,13 @@ CallInst *create_heap_replacement(IRBuilder<> &builder,
 
 unsigned rewrite_mallocs_in_clone(ArrayRef<CallBase *> malloc_calls,
                                   FunctionCallee guard_malloc,
-                                  FunctionCallee glibc_isolate_malloc,
+                                  FunctionCallee mte_malloc,
                                   Type *size_ty, LLVMContext &ctx,
                                   HeapBackend backend, int mode) {
   for (CallBase *call : malloc_calls) {
     IRBuilder<> builder(call);
     CallInst *replacement =
-        create_heap_replacement(builder, guard_malloc, glibc_isolate_malloc,
+	        create_heap_replacement(builder, guard_malloc, mte_malloc,
                                 size_ty, ctx, call->getArgOperand(0), backend,
                                 mode);
     replacement->setDebugLoc(call->getDebugLoc());
@@ -430,6 +442,42 @@ unsigned rewrite_mallocs_in_clone(ArrayRef<CallBase *> malloc_calls,
   }
 
   return static_cast<unsigned>(malloc_calls.size());
+}
+
+void rewrite_posix_memalign_call(CallBase *call, FunctionCallee guard_malloc,
+                                 FunctionCallee mte_malloc,
+                                 Type *size_ty, LLVMContext &ctx,
+                                 HeapBackend backend, int mode) {
+  IRBuilder<> builder(call);
+  CallInst *replacement =
+      create_heap_replacement(builder, guard_malloc, mte_malloc,
+                              size_ty, ctx, call->getArgOperand(2), backend,
+                              mode);
+  replacement->setDebugLoc(call->getDebugLoc());
+  builder.CreateStore(replacement, call->getArgOperand(0));
+
+  if (!call->use_empty()) {
+    Value *is_null =
+        builder.CreateICmpEQ(replacement, ConstantPointerNull::get(
+                                              PointerType::getUnqual(ctx)));
+    Value *success = ConstantInt::get(call->getType(), 0);
+    Value *enomem = ConstantInt::get(call->getType(), 12);
+    Value *status = builder.CreateSelect(is_null, enomem, success);
+    call->replaceAllUsesWith(status);
+  }
+  call->eraseFromParent();
+}
+
+unsigned rewrite_posix_memaligns_in_clone(ArrayRef<CallBase *> calls,
+                                          FunctionCallee guard_malloc,
+                                          FunctionCallee mte_malloc,
+                                          Type *size_ty, LLVMContext &ctx,
+                                          HeapBackend backend, int mode) {
+  for (CallBase *call : calls) {
+    rewrite_posix_memalign_call(call, guard_malloc, mte_malloc,
+                                size_ty, ctx, backend, mode);
+  }
+  return static_cast<unsigned>(calls.size());
 }
 
 struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
@@ -446,27 +494,27 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
     FunctionCallee guard_malloc =
         module.getOrInsertFunction("guard_malloc", ptr_ty, size_ty,
                                     Type::getInt32Ty(ctx));
-    FunctionCallee glibc_isolate_malloc =
-        module.getOrInsertFunction("isolate_malloc", ptr_ty, size_ty);
+    FunctionCallee mte_malloc =
+        module.getOrInsertFunction("qs_mte_malloc", ptr_ty, size_ty);
     FunctionCallee guard_free =
         module.getOrInsertFunction("guard_free", Type::getVoidTy(ctx), ptr_ty);
     FunctionCallee qs_free =
         module.getOrInsertFunction("qs_free", Type::getVoidTy(ctx), ptr_ty);
     FunctionCallee qs_realloc =
         module.getOrInsertFunction("qs_realloc", ptr_ty, ptr_ty, size_ty);
-    bool uses_glibc_isolate = false;
+    bool uses_mte_tagging = false;
     bool uses_quicksafe_heap = false;
     for (const Target &target : targets) {
       if (target.kind != "heap") {
         continue;
       }
-      if (heap_backend(target) == HeapBackend::GlibcIsolate) {
-        uses_glibc_isolate = true;
+      if (heap_backend(target) == HeapBackend::MteTagging) {
+        uses_mte_tagging = true;
       } else {
         uses_quicksafe_heap = true;
       }
     }
-    if (uses_glibc_isolate) {
+    if (uses_mte_tagging) {
       require_glibc_build();
     }
 
@@ -483,6 +531,8 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
           if (Target *target =
                   find_target_in_index(target_index, call->getDebugLoc(), "heap")) {
             if (is_malloc_call(*call)) {
+              heap_calls.push_back({call, target});
+            } else if (is_posix_memalign_call(*call)) {
               heap_calls.push_back({call, target});
             } else {
               heap_wrapper_calls.push_back({call, target});
@@ -509,16 +559,21 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
       Target *target = match.target;
       IRBuilder<> builder(call);
       HeapBackend backend = heap_backend(*target);
-      CallInst *replacement = create_heap_replacement(
-          builder, isolated_malloc, glibc_isolate_malloc, size_ty, ctx,
-          call->getArgOperand(0), backend, target->mode);
-      replacement->setDebugLoc(call->getDebugLoc());
-      call->replaceAllUsesWith(replacement);
-      call->eraseFromParent();
+      if (is_malloc_call(*call)) {
+        CallInst *replacement = create_heap_replacement(
+            builder, isolated_malloc, mte_malloc, size_ty, ctx,
+            call->getArgOperand(0), backend, target->mode);
+        replacement->setDebugLoc(call->getDebugLoc());
+        call->replaceAllUsesWith(replacement);
+        call->eraseFromParent();
+      } else {
+        rewrite_posix_memalign_call(call, isolated_malloc, mte_malloc,
+                                    size_ty, ctx, backend, target->mode);
+      }
       target->matched = true;
       log_event("rewrite heap name=" + target->name + " at " +
                 target->file + ":" + std::to_string(target->line) +
-                " allocator=" + heap_backend_name(backend));
+                " backend=" + heap_backend_name(backend));
       changed = true;
     }
 
@@ -548,12 +603,16 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
       ClonedFunction clone = clone_function_for_target(module, *callee, *target);
       HeapBackend backend = heap_backend(*target);
       unsigned rewrites = rewrite_mallocs_in_clone(
-          clone.malloc_calls, guard_malloc, glibc_isolate_malloc, size_ty, ctx,
+          clone.malloc_calls, guard_malloc, mte_malloc, size_ty, ctx,
           backend, target->mode);
-      if (rewrites == 0) {
+      unsigned posix_rewrites = rewrite_posix_memaligns_in_clone(
+          clone.posix_memalign_calls, guard_malloc, mte_malloc,
+          size_ty, ctx, backend, target->mode);
+      if (rewrites == 0 && posix_rewrites == 0) {
         clone.function->eraseFromParent();
         log_event("clone skip name=" + target->name + " callee=" +
-                  callee->getName().str() + " reason=no-malloc-in-callee at " +
+                  callee->getName().str() +
+                  " reason=no-supported-allocator-in-callee at " +
                   location_string(call->getDebugLoc()));
         continue;
       }
@@ -565,8 +624,10 @@ struct QuickSafePass : public PassInfoMixin<QuickSafePass> {
                 " callsite=" + location_string(call->getDebugLoc()) +
                 " callee=" + callee->getName().str() +
                 " clone=" + clone.function->getName().str() +
-                " allocator=" + heap_backend_name(backend) +
-                " malloc-rewrites=" + std::to_string(rewrites));
+                " backend=" + heap_backend_name(backend) +
+                " malloc-rewrites=" + std::to_string(rewrites) +
+                " posix-memalign-rewrites=" +
+                std::to_string(posix_rewrites));
       changed = true;
     }
 
