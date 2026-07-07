@@ -19,6 +19,10 @@ void *qs_realloc(void *ptr, size_t size);
 int qs_is_isolated(void *ptr);
 size_t qs_page_size(void);
 void qs_install_segv_handler(void);
+void qs_set_runtime_log_enabled(int enabled);
+
+typedef void (*qs_signal_reporter_t)(int sig, void *fault_addr);
+void qs_set_signal_reporter(qs_signal_reporter_t reporter);
 
 /* 新增 API */
 void *qs_isolated_malloc_mode(size_t size, int mode);
@@ -30,6 +34,10 @@ void *qs_isolated_global(size_t size);
 /* LTO 栈对象提升 API */
 void *guard_malloc(size_t size, int mode);
 void guard_free(void *ptr);
+
+/* MTE tagging 后端 API */
+void *qs_mte_malloc(size_t size);
+void qs_mte_free(void *ptr);
 
 #ifdef __cplusplus
 }
