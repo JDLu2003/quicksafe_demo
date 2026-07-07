@@ -1,0 +1,3 @@
+[
+  {"file":"inline_posix_test.c","line":15,"kind":"heap","name":"target_inline_aligned_malloc","action":"heap-replace","mode":"overflow"}
+]

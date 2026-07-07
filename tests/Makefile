@@ -23,6 +23,8 @@ LTO_TEST_BIN ?= test_hardened_lto
 GLIBC_ISOLATE_TEST_BIN ?= test_glibc_isolate_lto
 REALLOC_TEST_BIN ?= realloc_hardened_lto
 CLONE_TEST_BIN ?= clone_hardened_lto
+CLONE_POSIX_TEST_BIN ?= clone_posix_hardened_lto
+INLINE_POSIX_TEST_BIN ?= inline_posix_hardened_lto
 PASS_LOG ?= test_pass.log
 RUN_LOG ?= test_run.log
 TS := $(shell date +%Y%m%d_%H%M%S)
@@ -39,8 +41,14 @@ REALLOC_RUN_LOG ?= test_realloc_lto_run_$(TS).log
 CLONE_CONFIG ?= clone_target.json
 CLONE_PASS_LOG ?= test_clone_lto_pass_$(TS).log
 CLONE_RUN_LOG ?= test_clone_lto_run_$(TS).log
+CLONE_POSIX_CONFIG ?= clone_posix_target.json
+CLONE_POSIX_PASS_LOG ?= test_clone_posix_lto_pass_$(TS).log
+CLONE_POSIX_RUN_LOG ?= test_clone_posix_lto_run_$(TS).log
+INLINE_POSIX_CONFIG ?= inline_posix_target.json
+INLINE_POSIX_PASS_LOG ?= test_inline_posix_lto_pass_$(TS).log
+INLINE_POSIX_RUN_LOG ?= test_inline_posix_lto_run_$(TS).log
 
-.PHONY: all lto glibc-isolate-lto realloc-lto clone-lto run run-lto run-glibc-isolate-lto run-realloc-lto run-clone-lto clean FORCE
+.PHONY: all lto glibc-isolate-lto realloc-lto clone-lto clone-posix-lto inline-posix-lto run run-lto run-glibc-isolate-lto run-realloc-lto run-clone-lto run-clone-posix-lto run-inline-posix-lto clean FORCE
 
 # 构建测试程序：用 Pass 插件编译 test.c，链接 Runtime 静态库
 all: $(TEST_BIN)
@@ -77,6 +85,16 @@ clone-lto: $(CLONE_TEST_BIN)
 	@echo "[test] clone LTO 测试程序构建完成: $(CLONE_TEST_BIN)"
 	@echo "[test] clone LTO Pass 日志: $(CLONE_PASS_LOG)"
 
+clone-posix-lto: $(CLONE_POSIX_TEST_BIN)
+	@echo ""
+	@echo "[test] clone posix_memalign LTO 测试程序构建完成: $(CLONE_POSIX_TEST_BIN)"
+	@echo "[test] clone posix_memalign LTO Pass 日志: $(CLONE_POSIX_PASS_LOG)"
+
+inline-posix-lto: $(INLINE_POSIX_TEST_BIN)
+	@echo ""
+	@echo "[test] inline posix_memalign LTO 测试程序构建完成: $(INLINE_POSIX_TEST_BIN)"
+	@echo "[test] inline posix_memalign LTO Pass 日志: $(INLINE_POSIX_PASS_LOG)"
+
 $(LTO_TEST_BIN): test.c $(PASS_SO) $(RUNTIME_LIB) $(CONFIG) FORCE
 	@echo "[test] 编译 test.c（生成 LTO bitcode，链接后整模块运行 Pass，链接 Runtime 库）"
 	$(LLVM_CC) $(CFLAGS) -flto=full -emit-llvm -c test.c -o $(BUILD)/test_lto.bc
@@ -87,9 +105,9 @@ $(LTO_TEST_BIN): test.c $(PASS_SO) $(RUNTIME_LIB) $(CONFIG) FORCE
 	$(LLVM_CC) -c $(BUILD)/test_lto_hardened.bc -o $(BUILD)/test_lto_hardened.o
 	$(LLVM_CXX) $(BUILD)/test_lto_hardened.o -o $@ $(RUNTIME_LIB) $(CXX_RUNTIME_LIBS)
 
-$(GLIBC_ISOLATE_TEST_BIN): test.c $(PASS_SO) $(RUNTIME_LIB) $(GLIBC_ISOLATE_CONFIG)
-	@echo "[test] 编译 test.c（LD 阶段 LTO 加载 Pass，目标 heap malloc 替换为 isolate_malloc）"
-	QS_TARGET_CONFIG=$(GLIBC_ISOLATE_CONFIG) QS_PASS_LOG=$(GLIBC_ISOLATE_PASS_LOG) QS_GLIBC_BUILD=$(GLIBC_BUILD) \
+$(GLIBC_ISOLATE_TEST_BIN): test.c $(PASS_SO) $(RUNTIME_LIB) $(GLIBC_ISOLATE_CONFIG) FORCE
+	@echo "[test] 编译 test.c（LD 阶段 LTO 加载 Pass，目标 heap malloc 替换为 qs_mte_malloc）"
+	QS_TARGET_CONFIG=$(GLIBC_ISOLATE_CONFIG) QS_PASS_LOG=$(GLIBC_ISOLATE_PASS_LOG) \
 	  $(LLVM_CC) $(CFLAGS) -flto -fuse-ld=lld \
 	  -Wl,--load-pass-plugin=$(PASS_SO) \
 	  -Wl,--dynamic-linker=$(GLIBC_LD) -Wl,-rpath,$(GLIBC_BUILD) \
@@ -118,6 +136,26 @@ $(CLONE_TEST_BIN): clone_test.c $(PASS_SO) $(RUNTIME_LIB) $(CLONE_CONFIG) FORCE
 	  $(BUILD)/clone_lto_linked.bc -o $(BUILD)/clone_lto_hardened.bc
 	$(LLVM_CC) -c $(BUILD)/clone_lto_hardened.bc -o $(BUILD)/clone_lto_hardened.o
 	$(LLVM_CXX) $(BUILD)/clone_lto_hardened.o -o $@ $(RUNTIME_LIB) $(CXX_RUNTIME_LIBS)
+
+$(CLONE_POSIX_TEST_BIN): clone_posix_test.c $(PASS_SO) $(RUNTIME_LIB) $(CLONE_POSIX_CONFIG) FORCE
+	@echo "[test] 编译 clone_posix_test.c（验证 wrapper clone 后改写 posix_memalign）"
+	$(LLVM_CC) $(CFLAGS) -flto=full -emit-llvm -c clone_posix_test.c -o $(BUILD)/clone_posix_lto.bc
+	$(LLVM_LINK) $(BUILD)/clone_posix_lto.bc -o $(BUILD)/clone_posix_lto_linked.bc
+	QS_TARGET_CONFIG=$(CLONE_POSIX_CONFIG) QS_PASS_LOG=$(CLONE_POSIX_PASS_LOG) \
+	  $(LLVM_OPT) -load-pass-plugin=$(PASS_SO) -passes=quick-safe-pass \
+	  $(BUILD)/clone_posix_lto_linked.bc -o $(BUILD)/clone_posix_lto_hardened.bc
+	$(LLVM_CC) -c $(BUILD)/clone_posix_lto_hardened.bc -o $(BUILD)/clone_posix_lto_hardened.o
+	$(LLVM_CXX) $(BUILD)/clone_posix_lto_hardened.o -o $@ $(RUNTIME_LIB) $(CXX_RUNTIME_LIBS)
+
+$(INLINE_POSIX_TEST_BIN): inline_posix_test.c $(PASS_SO) $(RUNTIME_LIB) $(INLINE_POSIX_CONFIG) FORCE
+	@echo "[test] 编译 inline_posix_test.c（验证 inlinedAt 调用点匹配 posix_memalign）"
+	$(LLVM_CC) -g -O1 -flto=full -emit-llvm -c inline_posix_test.c -o $(BUILD)/inline_posix_lto.bc
+	$(LLVM_LINK) $(BUILD)/inline_posix_lto.bc -o $(BUILD)/inline_posix_lto_linked.bc
+	QS_TARGET_CONFIG=$(INLINE_POSIX_CONFIG) QS_PASS_LOG=$(INLINE_POSIX_PASS_LOG) \
+	  $(LLVM_OPT) -load-pass-plugin=$(PASS_SO) -passes=quick-safe-pass \
+	  $(BUILD)/inline_posix_lto_linked.bc -o $(BUILD)/inline_posix_lto_hardened.bc
+	$(LLVM_CC) -c $(BUILD)/inline_posix_lto_hardened.bc -o $(BUILD)/inline_posix_lto_hardened.o
+	$(LLVM_CXX) $(BUILD)/inline_posix_lto_hardened.o -o $@ $(RUNTIME_LIB) $(CXX_RUNTIME_LIBS)
 
 # 运行测试程序并校验结果
 run: $(TEST_BIN)
@@ -163,21 +201,22 @@ run-lto: $(LTO_TEST_BIN)
 
 run-glibc-isolate-lto: $(GLIBC_ISOLATE_TEST_BIN)
 	@echo "[test] 校验 glibc isolate LTO Pass 重写日志: $(GLIBC_ISOLATE_PASS_LOG)"
-	@if grep -q "rewrite heap.*allocator=glibc-isolate" $(GLIBC_ISOLATE_PASS_LOG); then \
-	  echo "[test] Pass 日志包含 glibc-isolate heap 重写"; \
+	@if grep -q "rewrite heap.*backend=mte-tagging" $(GLIBC_ISOLATE_PASS_LOG); then \
+	  echo "[test] Pass 日志包含 mte-tagging heap 重写"; \
 	else \
-	  echo "[test] 失败: Pass 日志缺少 glibc-isolate heap 重写"; \
-	  grep -E "rewrite|target-not-matched|allocator" $(GLIBC_ISOLATE_PASS_LOG) || true; \
+	  echo "[test] 失败: Pass 日志缺少 mte-tagging heap 重写"; \
+	  grep -E "rewrite|target-not-matched|backend" $(GLIBC_ISOLATE_PASS_LOG) || true; \
 	  exit 1; \
 	fi
-	@echo "[test] 校验二进制动态符号引用 isolate_malloc"
-	@if nm -D $(GLIBC_ISOLATE_TEST_BIN) | grep -q " U isolate_malloc"; then \
-	  echo "[test] isolate_malloc 动态引用校验通过"; \
+	@echo "[test] 校验二进制符号引用 qs_mte_malloc 和 isolate_malloc"
+	@if nm $(GLIBC_ISOLATE_TEST_BIN) | grep -q " T qs_mte_malloc" && nm -D $(GLIBC_ISOLATE_TEST_BIN) | grep -Eq " [Uw] isolate_malloc"; then \
+	  echo "[test] qs_mte_malloc wrapper 与 isolate_malloc 动态引用校验通过"; \
 	else \
-	  echo "[test] 失败: 未找到 isolate_malloc 动态引用"; \
-	  nm -D $(GLIBC_ISOLATE_TEST_BIN) | grep -E "isolate_malloc|qs_isolated|guard_malloc" || true; \
+	  echo "[test] 失败: 未找到 qs_mte_malloc wrapper 或 isolate_malloc 动态引用"; \
+	  nm $(GLIBC_ISOLATE_TEST_BIN) | grep -E "qs_mte_malloc|qs_mte_free|isolate_malloc|qs_isolated|guard_malloc" || true; \
+	  nm -D $(GLIBC_ISOLATE_TEST_BIN) | grep -E "qs_mte_malloc|qs_mte_free|isolate_malloc|qs_isolated|guard_malloc" || true; \
 	  exit 1; \
-		fi
+	fi
 
 run-realloc-lto: $(REALLOC_TEST_BIN)
 	@echo "[test] 运行 realloc LTO 测试程序: ./$(REALLOC_TEST_BIN)"
@@ -214,9 +253,45 @@ run-clone-lto: $(CLONE_TEST_BIN)
 	  exit 1; \
 	fi
 
+run-clone-posix-lto: $(CLONE_POSIX_TEST_BIN)
+	@echo "[test] 运行 clone posix_memalign LTO 测试程序: ./$(CLONE_POSIX_TEST_BIN)"
+	@./$(CLONE_POSIX_TEST_BIN) > $(CLONE_POSIX_RUN_LOG) 2>&1; exit_code=$$?; \
+	  cat $(CLONE_POSIX_RUN_LOG); \
+	  if [ $$exit_code -eq 0 ]; then \
+	    echo "[test] 失败: clone posix_memalign 测试应触发 guard page 非 0 退出"; exit 1; \
+	  fi; \
+	  echo "[test] clone posix_memalign LTO 运行日志已保存: $(CLONE_POSIX_RUN_LOG)"; \
+	  echo "[test] clone posix_memalign 测试按预期触发保护: 退出码 $$exit_code"
+	@echo "[test] 校验 clone posix_memalign Pass 重写日志: $(CLONE_POSIX_PASS_LOG)"
+	@if grep -q "clone heap-wrapper.*target_project_aligned_malloc" $(CLONE_POSIX_PASS_LOG) && grep -q "posix-memalign-rewrites=1" $(CLONE_POSIX_PASS_LOG); then \
+	  echo "[test] clone posix_memalign Pass 重写校验通过（wrapper clone + 目标 posix_memalign 重写）"; \
+	else \
+	  echo "[test] 失败: clone posix_memalign Pass 重写日志不完整"; \
+	  grep -E "clone|rewrite|target-not-matched|posix" $(CLONE_POSIX_PASS_LOG) || true; \
+	  exit 1; \
+	fi
+
+run-inline-posix-lto: $(INLINE_POSIX_TEST_BIN)
+	@echo "[test] 运行 inline posix_memalign LTO 测试程序: ./$(INLINE_POSIX_TEST_BIN)"
+	@./$(INLINE_POSIX_TEST_BIN) > $(INLINE_POSIX_RUN_LOG) 2>&1; exit_code=$$?; \
+	  cat $(INLINE_POSIX_RUN_LOG); \
+	  if [ $$exit_code -eq 0 ]; then \
+	    echo "[test] 失败: inline posix_memalign 测试应触发 guard page 非 0 退出"; exit 1; \
+	  fi; \
+	  echo "[test] inline posix_memalign LTO 运行日志已保存: $(INLINE_POSIX_RUN_LOG)"; \
+	  echo "[test] inline posix_memalign 测试按预期触发保护: 退出码 $$exit_code"
+	@echo "[test] 校验 inline posix_memalign Pass 重写日志: $(INLINE_POSIX_PASS_LOG)"
+	@if grep -q "rewrite heap.*target_inline_aligned_malloc" $(INLINE_POSIX_PASS_LOG); then \
+	  echo "[test] inline posix_memalign Pass 重写校验通过（inlinedAt 调用点 + posix_memalign 重写）"; \
+	else \
+	  echo "[test] 失败: inline posix_memalign Pass 重写日志不完整"; \
+	  grep -E "rewrite|target-not-matched|posix" $(INLINE_POSIX_PASS_LOG) || true; \
+	  exit 1; \
+	fi
+
 # 清理测试产物
 clean:
 	@echo "[test] 清理测试产物"
-	rm -f $(TEST_BIN) $(LTO_TEST_BIN) $(GLIBC_ISOLATE_TEST_BIN) $(REALLOC_TEST_BIN) $(CLONE_TEST_BIN) $(PASS_LOG) $(RUN_LOG) test_lto_pass_*.log test_lto_run_*.log test_glibc_isolate_lto_pass_*.log test_realloc_lto_pass_*.log test_realloc_lto_run_*.log test_clone_lto_pass_*.log test_clone_lto_run_*.log
+	rm -f $(TEST_BIN) $(LTO_TEST_BIN) $(GLIBC_ISOLATE_TEST_BIN) $(REALLOC_TEST_BIN) $(CLONE_TEST_BIN) $(CLONE_POSIX_TEST_BIN) $(INLINE_POSIX_TEST_BIN) $(PASS_LOG) $(RUN_LOG) test_lto_pass_*.log test_lto_run_*.log test_glibc_isolate_lto_pass_*.log test_realloc_lto_pass_*.log test_realloc_lto_run_*.log test_clone_lto_pass_*.log test_clone_lto_run_*.log test_clone_posix_lto_pass_*.log test_clone_posix_lto_run_*.log test_inline_posix_lto_pass_*.log test_inline_posix_lto_run_*.log
 
 FORCE:

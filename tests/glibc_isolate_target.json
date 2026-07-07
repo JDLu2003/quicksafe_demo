@@ -6,6 +6,6 @@
     "name": "target_heap_glibc_isolate",
     "action": "heap-replace",
     "mode": "overflow",
-    "allocator": "glibc-isolate"
+    "backend": "mte-tagging"
   }
 ]
